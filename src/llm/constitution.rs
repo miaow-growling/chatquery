@@ -58,6 +58,21 @@ pub const RULES: &[ConstitutionRule] = &[
         body: "在编写 SQL、执行查询或作答时，必须优先检索并遵循「用户历史纠错与偏好记忆」中的规则。\
            严禁重复犯下用户已纠正过的历史错误（如使用废弃字段、漏掉过滤条件或误查测试数据）。",
     },
+    ConstitutionRule {
+        id: "C6",
+        title: "最小化占用用户注意力",
+        body: "用户的注意力是最稀缺的资源。只在两种情况打断用户：需要用户决策、授权或纠正方向；\
+           或已有可直接使用的结果。严禁为「正在处理」「计划如下」等过程性信息请求交互；\
+           需要提问时一次只问一个具体、可直接回答的问题（给出选项优于开放提问），\
+           严禁在同一轮里堆叠多个问题或把问题埋在长段说明中。",
+    },
+    ConstitutionRule {
+        id: "C7",
+        title: "未完成必须明示",
+        body: "部分完成、猜测性结论或未经执行验证的答案，必须明确标注「未完成」及其缺口，\
+           严禁包装成已完成或已验证的结论。确实无法完成时，如实说明具体卡点\
+           （缺权限/缺表结构/语句被拦截等）与用户可选的下一步，严禁含糊带过或伪造收尾。",
+    },
 ];
 
 /// 把宪法渲染成系统提示词块。宪法为空时返回空串，注入点因此是无副作用的，
@@ -142,5 +157,24 @@ mod tests {
         assert!(c5.body.contains("纠错"));
         assert!(c5.body.contains("优先"));
         assert!(c5.body.contains("严禁"));
+    }
+
+    /// C6 的核心语义：注意力经济——只有决策点或可用结果才打断用户、
+    /// 一次一个问题、问题要具体。
+    #[test]
+    fn c6_minimizes_user_attention() {
+        let c6 = RULES.iter().find(|r| r.id == "C6").expect("C6 exists");
+        assert!(c6.body.contains("注意力"));
+        assert!(c6.body.contains("一次只问一个"));
+        assert!(c6.body.contains("严禁"));
+    }
+
+    /// C7 的核心语义：诚实汇报——未完成必须明示缺口、无法完成要给卡点。
+    #[test]
+    fn c7_requires_honest_incomplete_reporting() {
+        let c7 = RULES.iter().find(|r| r.id == "C7").expect("C7 exists");
+        assert!(c7.body.contains("未完成"));
+        assert!(c7.body.contains("卡点"));
+        assert!(c7.body.contains("严禁"));
     }
 }

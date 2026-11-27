@@ -9,7 +9,7 @@ use crate::llm::planner::{needs_planning, plan_task, PlanStep};
 use crate::llm::policy::{check_statement, PolicyDecision};
 use crate::llm::tools::{build_registry, resolve_conn, ToolContext, ToolRegistry, ToolScope};
 use crate::llm::trace::{detect_redundant, hash_str};
-use crate::llm::worker::{classify_step, WorkerKind};
+use crate::llm::worker::{classify_step, split_worker_status, WorkerKind, WorkerStatus};
 use crate::llm::{
     AuditEvent, AuditSink, GenerationTrace, KbLoader, MemoryLoader, MemorySaver, StepTrace,
     TerminateReason, TraceSink, TurnTrace,
@@ -429,12 +429,18 @@ impl Agent {
                     self.usage = add_usage(self.usage, Some(worker.usage));
                 }
                 if let Some(result) = wres? {
-                    let _ = tx.send(BackendMsg::ChatTool(format!("步骤 {} 完成（{}）", step.index, role.label())));
-                    shared_context.push_str(&format!(
-                        "步骤 {}（{}）：{}\n\n",
+                    let (st, body) = split_worker_status(&result);
+                    let _ = tx.send(BackendMsg::ChatTool(step_status_notice(
                         step.index,
                         role.label(),
-                        result
+                        st,
+                    )));
+                    shared_context.push_str(&format!(
+                        "步骤 {}（{}{}）：{}\n\n",
+                        step.index,
+                        role.label(),
+                        step_status_suffix(st),
+                        body
                     ));
                     let note: String = result.chars().take(80).collect();
                     self.memory.note_result(&format!("{}: {}", role.label(), note));
@@ -528,11 +534,12 @@ impl Agent {
                         let wres = worker.react(wmsg, &tx_clone).await;
                         let usage = worker.usage;
                         let res_text = wres.ok().flatten();
-                        if res_text.is_some() {
-                            let _ = tx_clone.send(BackendMsg::ChatTool(format!(
-                                "步骤 {} 完成（{}）",
+                        if let Some(t) = res_text.as_deref() {
+                            let (st, _) = split_worker_status(t);
+                            let _ = tx_clone.send(BackendMsg::ChatTool(step_status_notice(
                                 step.index,
-                                role.label()
+                                role.label(),
+                                st,
                             )));
                         }
                         (step, res_text, usage)
@@ -555,11 +562,13 @@ impl Agent {
                 stage_results.sort_by_key(|(s, _)| s.index);
                 for (step, result) in stage_results {
                     let role = classify_step(&step.description);
+                    let (st, body) = split_worker_status(&result);
                     shared_context.push_str(&format!(
-                        "步骤 {}（{}）：{}\n\n",
+                        "步骤 {}（{}{}）：{}\n\n",
                         step.index,
                         role.label(),
-                        result
+                        step_status_suffix(st),
+                        body
                     ));
                     let note: String = result.chars().take(80).collect();
                     self.memory.note_result(&format!("{}: {}", role.label(), note));
@@ -1619,6 +1628,41 @@ async fn build_system_prompt(
     p
 }
 
+/// Worker 结构化收尾的展示/合并辅助：把 `[状态:…]` 解析结果转成
+/// shared_context 步骤头的后缀。done 与缺失状态（老提示词/模型漏写）
+/// 都不加标记，避免结果被误丢；blocked/failed 把原因显式带出，
+/// 让下游步骤与 synthesize 一眼看到缺口（super-agent Worker Report 纪律）。
+fn step_status_suffix(st: Option<(WorkerStatus, &str)>) -> String {
+    match st {
+        None | Some((WorkerStatus::Done, _)) => String::new(),
+        Some((WorkerStatus::Blocked, r)) => {
+            format!("·受阻：{}", if r.is_empty() { "未说明原因" } else { r })
+        }
+        Some((WorkerStatus::Failed, r)) => {
+            format!("·失败：{}", if r.is_empty() { "未说明原因" } else { r })
+        }
+    }
+}
+
+/// 同上，转成给用户的 ChatTool 进度通知：完成/受阻/失败三态文案。
+fn step_status_notice(index: usize, label: &str, st: Option<(WorkerStatus, &str)>) -> String {
+    match st {
+        None | Some((WorkerStatus::Done, _)) => format!("步骤 {} 完成（{}）", index, label),
+        Some((WorkerStatus::Blocked, r)) => format!(
+            "步骤 {} 受阻（{}）：{}",
+            index,
+            label,
+            if r.is_empty() { "未说明原因" } else { r }
+        ),
+        Some((WorkerStatus::Failed, r)) => format!(
+            "步骤 {} 失败（{}）：{}",
+            index,
+            label,
+            if r.is_empty() { "未说明原因" } else { r }
+        ),
+    }
+}
+
 /// Build a role-scoped system prompt for a delegated worker.
 async fn build_worker_system(
     role: WorkerKind,
@@ -1663,7 +1707,11 @@ async fn build_worker_system(
          写操作会先请用户确认（写前先查清影响范围并带精确 WHERE，写后核验严禁无条件全表扫描）；\
          DDL 与破坏性语句会被护栏拦截，请告知用户手动执行。\n\
          输出要求（降噪 2026-08-12）：你的产出只被 Orchestrator 综合，不直接展示给用户——\
-         只给结论与关键数据（行数/字段/范围/结果要点），不要叙述过程、不要复述题目或上述规则、不要客套，200 字内。\n",
+         只给结论与关键数据（行数/字段/范围/结果要点），不要叙述过程、不要复述题目或上述规则、不要客套，200 字内。\n\
+         最后必须以单独一行收尾（供下游步骤与综合判断依赖，未拿到结论严禁标 done）：\n\
+         [状态:done] 步骤已完成；\n\
+         [状态:blocked 一句话说明缺少什么或需要谁决定]；\n\
+         [状态:failed 一句话说明失败原因]。\n",
     );
     p
 }

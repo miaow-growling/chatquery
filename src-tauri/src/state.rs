@@ -24,4 +24,12 @@ pub struct AppState {
     /// `resolve_confirm` can reach a run that is already underway. Bounded by
     /// concurrency, not time — entries never outlive their turn.
     pub turns: Mutex<HashMap<String, TurnControl>>,
+    /// 每个会话（conv_id）当前进行中的 turn_id（super-agent P2 并行任务模型）：
+    /// 同一会话一次一个任务、跨会话并行。turn 结束时由事件桥按值匹配移除，
+    /// 避免误删接棒的新任务。
+    pub conv_turns: Mutex<HashMap<String, String>>,
+    /// 全局并行任务上限（super-agent WorkerSlots 的桌面版）。acquire 失败
+    /// 直接拒绝新任务而不是排队——桌面场景用户需要立刻知道忙不过来。
+    /// `Arc` 使命令层可以 clone 后 `try_acquire_owned`。
+    pub turn_slots: Arc<tokio::sync::Semaphore>,
 }

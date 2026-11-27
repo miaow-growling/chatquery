@@ -514,6 +514,8 @@ export interface ConversationSummary {
   title: string;
   conn_id: string | null;
   conn_name: string | null;
+  /// 会话绑定的数据库（数据库主工作区分组键）；null = 未绑定。
+  db?: string | null;
   created: number;
   updated: number;
   pinned: boolean;
@@ -668,6 +670,37 @@ export interface TurnTraceDto {
   total_ms: number;
   usage?: TokenUsage | null;
   redundant_calls?: string[];
+}
+
+/// Chat 事件统一信封（super-agent P2 并行任务）：前端按 conv_id 路由——
+/// 当前打开的会话流式渲染，后台会话只更新任务状态。
+export interface TurnEventEnvelope<T> {
+  turn_id: string;
+  conv_id: string | null;
+  data: T;
+}
+
+/// `chat-done` 终态载荷：status ∈ done | failed | cancelled。
+export interface TurnEndPayload {
+  turn_id: string;
+  conv_id: string | null;
+  status: string;
+  error: string | null;
+}
+
+/// 一次 Agent 轮次作为持久任务实体（任务面板数据源）。
+/// status ∈ working | awaiting_confirm | done | failed | cancelled | interrupted。
+export interface AgentTaskDto {
+  id: string;
+  conv_id: string | null;
+  title: string;
+  user_query: string;
+  status: string;
+  result: string;
+  error: string | null;
+  created: number;
+  updated: number;
+  finished: number | null;
 }
 
 /// 数据助手 (Data Assistant)

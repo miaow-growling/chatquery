@@ -62,6 +62,29 @@ pub struct DbMemory {
     pub updated: i64,
 }
 
+/// 一次 agent 会话轮次作为持久任务实体（super-agent「Ticket」的桌面版）。
+/// 把每轮对话从内存过程升级为可查询、可恢复、可并行跟踪的记录：
+/// 任务面板按 `status` 只把「需要人的」摆到面前，重启后 `working` 的
+/// 任务被标记 `interrupted` 供用户决定重跑。
+///
+/// 状态机：working →（awaiting_confirm ⇄ working）→ done | failed | cancelled；
+/// 启动时 working/awaiting_confirm → interrupted（终态）。
+pub struct AgentTask {
+    pub id: String,
+    pub conv_id: Option<String>,
+    /// 用户请求预览（≤120 字符），任务列表主文案。
+    pub title: String,
+    /// 用户请求全文，供中断后「重跑」回填输入框。
+    pub user_query: String,
+    pub status: String,
+    /// 最终 assistant 文本（截断存储），终态预览。
+    pub result: String,
+    pub error: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+    pub finished: Option<i64>,
+}
+
 /// SQLite-backed persistence for connection configs and (later) history.
 /// Single file under XDG_CONFIG_HOME/chatquery/app.db.
 ///
@@ -853,11 +876,38 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<DbMemory>> {
         let db_val = database.filter(|s| !s.trim().is_empty());
+        // 全局记忆（conn_id = ''）对任何连接/库生效，置顶注入、独立小配额：
+        // 通用偏好/元规则（如「回答用中文」）不该挤占连接级纠错的注入名额。
         let mut stmt = self.conn.prepare(
             "SELECT id, conn_id, database, content, source, user_raw, created, updated
              FROM db_memories
-             WHERE (conn_id = ?1 AND database IS NULL)
-                OR (conn_id = ?1 AND database = ?2)
+             WHERE (conn_id = '' AND database IS NULL)
+             ORDER BY updated DESC
+             LIMIT 5",
+        )?;
+        let global_rows = stmt.query_map([], |r| {
+            Ok(DbMemory {
+                id: r.get(0)?,
+                conn_id: r.get(1)?,
+                database: r.get(2)?,
+                content: r.get(3)?,
+                source: r.get(4)?,
+                user_raw: r.get(5)?,
+                created: r.get(6)?,
+                updated: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in global_rows {
+            out.push(row?);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, conn_id, database, content, source, user_raw, created, updated
+             FROM db_memories
+             WHERE conn_id != ''
+               AND ((conn_id = ?1 AND database IS NULL)
+                OR (conn_id = ?1 AND database = ?2))
              ORDER BY updated DESC
              LIMIT ?3",
         )?;
@@ -873,7 +923,6 @@ impl Storage {
                 updated: r.get(7)?,
             })
         })?;
-        let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
@@ -910,6 +959,107 @@ impl Storage {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    // --- Agent tasks（super-agent Ticket 桌面版）-------------------------------
+
+    fn row_to_agent_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTask> {
+        Ok(AgentTask {
+            id: r.get(0)?,
+            conv_id: r.get(1)?,
+            title: r.get(2)?,
+            user_query: r.get(3)?,
+            status: r.get(4)?,
+            result: r.get(5)?,
+            error: r.get(6)?,
+            created: r.get(7)?,
+            updated: r.get(8)?,
+            finished: r.get(9)?,
+        })
+    }
+
+    /// 新建任务记录（状态 working）。id 即 turn_id，由命令层生成。
+    pub fn add_agent_task(&self, task: &AgentTask) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_tasks
+                (id, conv_id, title, user_query, status, result, error, created, updated, finished)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', NULL, ?6, ?6, NULL)",
+            params![task.id, task.conv_id, task.title, task.user_query, task.status, task.created],
+        )?;
+        Ok(())
+    }
+
+    /// 更新任务状态（非终态转换，如 working ⇄ awaiting_confirm）。
+    pub fn update_agent_task_status(&self, id: &str, status: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE agent_tasks SET status = ?2, updated = ?3 WHERE id = ?1",
+            params![id, status, now_secs()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 任务终态收口：写入结果文本与错误、落 finished 时间戳。
+    /// result 只保留前 4000 字符——任务面板要的是预览，不是全文。
+    pub fn finish_agent_task(
+        &self,
+        id: &str,
+        status: &str,
+        result: &str,
+        error: Option<&str>,
+    ) -> Result<bool> {
+        let preview: String = result.chars().take(4000).collect();
+        let now = now_secs();
+        let n = self.conn.execute(
+            "UPDATE agent_tasks
+             SET status = ?2, result = ?3, error = ?4, updated = ?5, finished = ?5
+             WHERE id = ?1",
+            params![id, status, preview, error, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 任务列表，最近更新在前。
+    pub fn list_agent_tasks(&self, limit: usize) -> Result<Vec<AgentTask>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, conv_id, title, user_query, status, result, error, created, updated, finished
+             FROM agent_tasks
+             ORDER BY updated DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], Self::row_to_agent_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 按 id 取单个任务（事件桥回读最新行以广播 task-update）。
+    pub fn get_agent_task(&self, id: &str) -> Result<Option<AgentTask>> {
+        let task = self
+            .conn
+            .query_row(
+                "SELECT id, conv_id, title, user_query, status, result, error, created, updated, finished
+                 FROM agent_tasks WHERE id = ?1",
+                params![id],
+                Self::row_to_agent_task,
+            )
+            .optional()?;
+        Ok(task)
+    }
+
+    /// 启动时把上次未跑完的任务标记为 interrupted（终态），返回标记条数。
+    /// 对应 super-agent 的 assignmentInterrupted：诚实暴露中断，交给用户
+    /// 决定是否重跑，而不是假装任务还在或悄悄丢弃。
+    pub fn mark_interrupted_agent_tasks(&self) -> Result<usize> {
+        let now = now_secs();
+        let n = self.conn.execute(
+            "UPDATE agent_tasks
+             SET status = 'interrupted', error = '应用重启导致任务中断', updated = ?1, finished = ?1
+             WHERE status IN ('working', 'awaiting_confirm')",
+            params![now],
+        )?;
+        Ok(n)
     }
 
     /// Update an existing memory's content, database scope, or rule text ("纠正记忆").
@@ -963,7 +1113,7 @@ impl Storage {
     /// `None` labels rather than failing the whole chat list.
     pub fn list_conversations(&self) -> Result<Vec<ConversationSummary>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.id, c.title, c.conn_id, c.created, c.updated, c.pinned,
+            "SELECT c.id, c.title, c.conn_id, c.db, c.created, c.updated, c.pinned,
                     COUNT(m.id) AS msg_count,
                     (SELECT content FROM chat_messages m2
                       WHERE m2.conv_id = c.id ORDER BY m2.seq DESC LIMIT 1) AS last_content
@@ -975,17 +1125,18 @@ impl Storage {
         )?;
         let rows = stmt.query_map([], |r| {
             let conn_id: Option<String> = r.get(2)?;
-            let last_content: Option<String> = r.get(7)?;
+            let last_content: Option<String> = r.get(8)?;
             Ok(ConversationSummary {
                 id: r.get(0)?,
                 title: r.get(1)?,
                 conn_id: conn_id.clone(),
                 conn_name: None, // filled below
-                created: r.get(3)?,
-                updated: r.get(4)?,
-                pinned: r.get::<_, i64>(5)? != 0,
+                db: r.get(3)?,
+                created: r.get(4)?,
+                updated: r.get(5)?,
+                pinned: r.get::<_, i64>(6)? != 0,
                 last_preview: preview_of(last_content.as_deref()),
-                msg_count: r.get(6)?,
+                msg_count: r.get(7)?,
             })
         })?;
         let mut out = Vec::new();
@@ -999,21 +1150,37 @@ impl Storage {
         Ok(out)
     }
 
-    /// Create a conversation bound to `conn_id` (None = generic) and return
-    /// its id. `title` defaults to "新会话".
+    /// Create a conversation bound to `(conn_id, db)`（数据库主工作区分组键，
+    /// None = 未绑定）and return its id. `title` defaults to "新会话".
     pub fn create_conversation(
         &self,
         conn_id: Option<&str>,
+        db: Option<&str>,
         title: Option<&str>,
     ) -> Result<String> {
         let id = gen_id("s");
         let now = now_secs();
         self.conn.execute(
-            "INSERT INTO conversations (id, title, conn_id, created, updated, pinned)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-            params![id, title.unwrap_or("新会话"), conn_id, now, now],
+            "INSERT INTO conversations (id, title, conn_id, db, created, updated, pinned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![id, title.unwrap_or("新会话"), conn_id, db, now, now],
         )?;
         Ok(id)
+    }
+
+    /// 会话绑定跟随更新（数据库主工作区）：用户在会话里切换连接/库后，
+    /// 会话归属随之迁移到新的 (conn_id, db) 分组。
+    pub fn update_conversation_binding(
+        &self,
+        id: &str,
+        conn_id: Option<&str>,
+        db: Option<&str>,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE conversations SET conn_id = ?2, db = ?3 WHERE id = ?1",
+            params![id, conn_id, db],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn rename_conversation(&self, id: &str, title: &str) -> Result<()> {
@@ -1177,7 +1344,7 @@ impl Storage {
     /// when the id is unknown.
     fn conversation_summary(&self, id: &str) -> Result<Option<ConversationSummary>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.id, c.title, c.conn_id, c.created, c.updated, c.pinned,
+            "SELECT c.id, c.title, c.conn_id, c.db, c.created, c.updated, c.pinned,
                     COUNT(m.id) AS msg_count,
                     (SELECT content FROM chat_messages m2
                       WHERE m2.conv_id = c.id ORDER BY m2.seq DESC LIMIT 1) AS last_content
@@ -1188,17 +1355,18 @@ impl Storage {
         )?;
         let mut rows = stmt.query_map(params![id], |r| {
             let conn_id: Option<String> = r.get(2)?;
-            let last_content: Option<String> = r.get(7)?;
+            let last_content: Option<String> = r.get(8)?;
             Ok(ConversationSummary {
                 id: r.get(0)?,
                 title: r.get(1)?,
                 conn_id: conn_id.clone(),
                 conn_name: None,
-                created: r.get(3)?,
-                updated: r.get(4)?,
-                pinned: r.get::<_, i64>(5)? != 0,
+                db: r.get(3)?,
+                created: r.get(4)?,
+                updated: r.get(5)?,
+                pinned: r.get::<_, i64>(6)? != 0,
                 last_preview: preview_of(last_content.as_deref()),
-                msg_count: r.get(6)?,
+                msg_count: r.get(7)?,
             })
         })?;
         match rows.next() {
@@ -1729,6 +1897,51 @@ fn init_schema(conn: &Connection) -> Result<()> {
             pinned  INTEGER NOT NULL DEFAULT 0
         );",
     )?;
+    {
+        // 数据库主工作区：会话绑定到 (conn_id, db)。存量会话从最后一条带
+        // db_binding meta 的 assistant 消息回填库归属（Rust 侧解析，不依赖
+        // SQLite JSON1 扩展），让老会话也能进对分组。
+        let mut pragma = conn.prepare("PRAGMA table_info(conversations)")?;
+        let has_db: bool = pragma
+            .query_map([], |r| r.get::<_, String>(1))?
+            .any(|c| c.map(|n| n == "db").unwrap_or(false));
+        drop(pragma);
+        if !has_db {
+            conn.execute("ALTER TABLE conversations ADD COLUMN db TEXT", [])?;
+            let conv_ids: Vec<String> = {
+                let mut stmt = conn.prepare("SELECT id FROM conversations")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            for cid in conv_ids {
+                let meta: Option<String> = conn
+                    .query_row(
+                        "SELECT meta FROM chat_messages
+                         WHERE conv_id = ?1 AND meta LIKE '%db_binding%'
+                         ORDER BY seq DESC LIMIT 1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let db = meta.and_then(|m| {
+                    serde_json::from_str::<serde_json::Value>(&m)
+                        .ok()?
+                        .get("db_binding")?
+                        .get("db")?
+                        .as_str()
+                        .map(|s| s.to_string())
+                });
+                if let Some(db) = db {
+                    let _ = conn.execute(
+                        "UPDATE conversations SET db = ?1 WHERE id = ?2 AND db IS NULL",
+                        params![db, cid],
+                    );
+                }
+            }
+        }
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS chat_messages (
             id      TEXT PRIMARY KEY,
@@ -1786,6 +1999,22 @@ fn init_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_db_scripts_updated ON db_scripts(updated DESC);",
     )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_tasks (
+            id       TEXT PRIMARY KEY,
+            conv_id  TEXT,
+            title    TEXT NOT NULL,
+            user_query TEXT NOT NULL,
+            status   TEXT NOT NULL,
+            result   TEXT NOT NULL DEFAULT '',
+            error    TEXT,
+            created  INTEGER NOT NULL,
+            updated  INTEGER NOT NULL,
+            finished INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_updated ON agent_tasks(updated DESC);
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_conv ON agent_tasks(conv_id);",
+    )?;
     Ok(())
 }
 
@@ -1808,6 +2037,45 @@ mod tests {
     fn names(mut docs: Vec<KbDoc>) -> Vec<String> {
         docs.sort_by(|a, b| a.name.cmp(&b.name));
         docs.into_iter().map(|d| d.name).collect()
+    }
+
+    fn sample_task(id: &str, status: &str) -> AgentTask {
+        AgentTask {
+            id: id.to_string(),
+            conv_id: Some("c1".to_string()),
+            title: "查订单".to_string(),
+            user_query: "帮我查最近的订单".to_string(),
+            status: status.to_string(),
+            result: String::new(),
+            error: None,
+            created: 1700000000,
+            updated: 1700000000,
+            finished: None,
+        }
+    }
+
+    #[test]
+    fn agent_task_lifecycle_persists() {
+        let s = mem_store();
+        s.add_agent_task(&sample_task("turn-1", "working")).unwrap();
+        assert!(s.update_agent_task_status("turn-1", "awaiting_confirm").unwrap());
+        assert!(s.finish_agent_task("turn-1", "done", "结果文本", None).unwrap());
+
+        let tasks = s.list_agent_tasks(10).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[0].result, "结果文本");
+        assert!(tasks[0].finished.is_some());
+
+        // 终态任务不受中断标记影响；仅 working/awaiting_confirm 被标记。
+        assert_eq!(s.mark_interrupted_agent_tasks().unwrap(), 0);
+        s.add_agent_task(&sample_task("turn-2", "working")).unwrap();
+        s.add_agent_task(&sample_task("turn-3", "awaiting_confirm")).unwrap();
+        assert_eq!(s.mark_interrupted_agent_tasks().unwrap(), 2);
+        let tasks = s.list_agent_tasks(10).unwrap();
+        assert!(tasks
+            .iter()
+            .all(|t| t.id == "turn-1" || t.status == "interrupted"));
     }
 
     #[test]
@@ -2122,11 +2390,12 @@ mod tests {
     #[test]
     fn conv_crud_and_rename() {
         let s = mem_store();
-        let id = s.create_conversation(Some("c1"), None).unwrap();
+        let id = s.create_conversation(Some("c1"), Some("crm"), None).unwrap();
         let list = s.list_conversations().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "新会话");
         assert_eq!(list[0].conn_id.as_deref(), Some("c1"));
+        assert_eq!(list[0].db.as_deref(), Some("crm"));
         assert_eq!(list[0].msg_count, 0);
         assert_eq!(list[0].last_preview, "");
 
@@ -2140,10 +2409,26 @@ mod tests {
         assert!(s.rename_conversation("nope", "x").is_err());
     }
 
+    /// 数据库主工作区：会话绑定跟随更新——换库后 list/get 都反映新分组键。
+    #[test]
+    fn conv_binding_follows_update() {
+        let s = mem_store();
+        let id = s.create_conversation(Some("c1"), Some("crm"), None).unwrap();
+        assert!(s
+            .update_conversation_binding(&id, Some("c1"), Some("order"))
+            .unwrap());
+        let list = s.list_conversations().unwrap();
+        assert_eq!(list[0].db.as_deref(), Some("order"));
+        // 不存在的会话返回 false 而不是报错（幂等跟随）。
+        assert!(!s
+            .update_conversation_binding("nope", Some("c1"), None)
+            .unwrap());
+    }
+
     #[test]
     fn conv_append_seq_order_and_preview() {
         let mut s = mem_store();
-        let id = s.create_conversation(None, None).unwrap();
+        let id = s.create_conversation(None, None, None).unwrap();
         s.append_chat_messages(&id, &[msg("user", "第一问"), msg("assistant", "第一答")])
             .unwrap();
         s.append_chat_messages(&id, &[msg("user", "第二问")])
@@ -2168,7 +2453,7 @@ mod tests {
     #[test]
     fn conv_meta_roundtrip() {
         let mut s = mem_store();
-        let id = s.create_conversation(None, None).unwrap();
+        let id = s.create_conversation(None, None, None).unwrap();
         s.append_chat_messages(
             &id,
             &[NewChatMessage {
@@ -2187,7 +2472,7 @@ mod tests {
     #[test]
     fn conv_delete_cascades_messages() {
         let mut s = mem_store();
-        let id = s.create_conversation(None, None).unwrap();
+        let id = s.create_conversation(None, None, None).unwrap();
         s.append_chat_messages(&id, &[msg("user", "要删的"), msg("assistant", "也删")])
             .unwrap();
         assert_eq!(s.list_conversations().unwrap().len(), 1);
@@ -2200,7 +2485,7 @@ mod tests {
     #[test]
     fn conv_append_validates_input() {
         let mut s = mem_store();
-        let id = s.create_conversation(None, None).unwrap();
+        let id = s.create_conversation(None, None, None).unwrap();
         // Unknown conversation → error.
         assert!(s.append_chat_messages("nope", &[msg("user", "x")]).is_err());
         // Role outside whitelist → error.
@@ -2214,8 +2499,8 @@ mod tests {
     #[test]
     fn conv_list_order_by_updated() {
         let mut s = mem_store();
-        let a = s.create_conversation(None, None).unwrap();
-        let b = s.create_conversation(None, None).unwrap();
+        let a = s.create_conversation(None, None, None).unwrap();
+        let b = s.create_conversation(None, None, None).unwrap();
         // B gets a message later → B floats above A.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         s.append_chat_messages(&b, &[msg("user", "新活动")])
@@ -2231,7 +2516,7 @@ mod tests {
     #[test]
     fn conv_recent_window_is_tail_ascending() {
         let mut s = mem_store();
-        let id = s.create_conversation(None, None).unwrap();
+        let id = s.create_conversation(None, None, None).unwrap();
         s.append_chat_messages(
             &id,
             &[msg("user", "m1"), msg("assistant", "m2"), msg("user", "m3")],
@@ -2305,6 +2590,11 @@ mod tests {
         let _m4 = s
             .add_memory("c2", None, "c2的规则", "manual", "c2")
             .unwrap();
+        // 5. 全局记忆（conn_id = ''）：对任何连接/库生效
+        let g1 = s
+            .add_memory("", None, "回答一律使用中文", "manual", "说中文")
+            .unwrap();
+        assert_eq!(g1.conn_id, "");
 
         // Querying for (c1, db_alpha) should return m2 and m1, but not m3 or m4
         let alpha_mems = s.get_injected_memories("c1", Some("db_alpha"), 10).unwrap();
@@ -2313,6 +2603,12 @@ mod tests {
         assert!(alpha_contents.contains(&"全连接必须遵循的规范"));
         assert!(!alpha_contents.contains(&"db_beta的专属规则"));
         assert!(!alpha_contents.contains(&"c2的规则"));
+        // 全局记忆注入到任意连接/库，且置顶
+        assert!(alpha_contents.contains(&"回答一律使用中文"));
+        assert_eq!(alpha_mems[0].content, "回答一律使用中文");
+        // 其他连接同样能注入全局记忆
+        let c2_mems = s.get_injected_memories("c2", None, 10).unwrap();
+        assert!(c2_mems.iter().any(|m| m.id == g1.id));
 
         // Querying for (c1, None) should only return c1 whole-connection memories
         let c1_global = s.get_injected_memories("c1", None, 10).unwrap();
@@ -2330,8 +2626,10 @@ mod tests {
         // Delete
         s.delete_memory(&m1.id).unwrap();
         let after_del = s.get_injected_memories("c1", Some("db_alpha"), 10).unwrap();
-        assert_eq!(after_del.len(), 1);
-        assert_eq!(after_del[0].id, m2.id);
+        // 全局 g1 置顶 + 剩余的作用域记忆 m2。
+        assert_eq!(after_del.len(), 2);
+        assert_eq!(after_del[0].id, g1.id);
+        assert_eq!(after_del[1].id, m2.id);
     }
 
     #[test]

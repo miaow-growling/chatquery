@@ -39,6 +39,9 @@ import type {
   QueryOutput,
   RedisDbInfo,
   TurnTraceDto,
+  TurnEventEnvelope,
+  TurnEndPayload,
+  AgentTaskDto,
   Schema,
   SqlReference,
   StatusInfo,
@@ -341,10 +344,22 @@ export const api = {
     }),
   // --- Conversations (docs/chat-conversation-design.md) ---
   listConversations: () => invoke<ConversationSummary[]>("list_conversations"),
-  createConversation: (connId: string | null, title?: string | null) =>
+  createConversation: (
+    connId: string | null,
+    db?: string | null,
+    title?: string | null,
+  ) =>
     invoke<string>("create_conversation", {
       connId: connId ?? null,
+      db: db ?? null,
       title: title ?? null,
+    }),
+  /// 会话绑定跟随更新（数据库主工作区）：换库后把会话迁移到新分组。
+  updateConversationDb: (id: string, connId: string | null, db: string | null) =>
+    invoke<boolean>("update_conversation_db", {
+      id,
+      connId: connId ?? null,
+      db: db ?? null,
     }),
   renameConversation: (id: string, title: string) =>
     invoke("rename_conversation", { id, title }),
@@ -382,32 +397,52 @@ export const api = {
   clearAgentTraces: () => invoke<void>("clear_agent_traces"),
 };
 
-export function onChatToken(cb: (t: string) => void): Promise<UnlistenFn> {
-  return listen<string>("chat-token", (e) => cb(e.payload));
+export function onChatToken(
+  cb: (e: TurnEventEnvelope<string>) => void,
+): Promise<UnlistenFn> {
+  return listen<TurnEventEnvelope<string>>("chat-token", (e) => cb(e.payload));
 }
-export function onChatTool(cb: (t: string) => void): Promise<UnlistenFn> {
-  return listen<string>("chat-tool", (e) => cb(e.payload));
+export function onChatTool(
+  cb: (e: TurnEventEnvelope<string>) => void,
+): Promise<UnlistenFn> {
+  return listen<TurnEventEnvelope<string>>("chat-tool", (e) => cb(e.payload));
 }
-export function onChatDone(cb: () => void): Promise<UnlistenFn> {
-  return listen("chat-done", () => cb());
+export function onChatDone(cb: (e: TurnEndPayload) => void): Promise<UnlistenFn> {
+  return listen<TurnEndPayload>("chat-done", (e) => cb(e.payload));
 }
-export function onChatError(cb: (t: string) => void): Promise<UnlistenFn> {
-  return listen<string>("chat-error", (e) => cb(e.payload));
+export function onChatError(
+  cb: (e: TurnEventEnvelope<string>) => void,
+): Promise<UnlistenFn> {
+  return listen<TurnEventEnvelope<string>>("chat-error", (e) => cb(e.payload));
 }
 /// The orchestrator's plan, as structured steps (rendered as its own card).
-export function onChatPlan(cb: (steps: string[]) => void): Promise<UnlistenFn> {
-  return listen<string[]>("chat-plan", (e) => cb(e.payload));
+export function onChatPlan(
+  cb: (e: TurnEventEnvelope<string[]>) => void,
+): Promise<UnlistenFn> {
+  return listen<TurnEventEnvelope<string[]>>("chat-plan", (e) => cb(e.payload));
 }
 /// Token cost of the turn that just ended. Emitted before `chat-done`, and
 /// only by providers that report usage — absence means "unknown", not zero.
-export function onChatUsage(cb: (u: TokenUsage) => void): Promise<UnlistenFn> {
-  return listen<TokenUsage>("chat-usage", (e) => cb(e.payload));
+export function onChatUsage(
+  cb: (e: TurnEventEnvelope<TokenUsage>) => void,
+): Promise<UnlistenFn> {
+  return listen<TurnEventEnvelope<TokenUsage>>("chat-usage", (e) => cb(e.payload));
 }
 /// A write statement the guardrail paused; the turn is blocked until answered.
 export function onChatConfirm(
-  cb: (req: ConfirmRequest) => void,
+  cb: (e: TurnEventEnvelope<ConfirmRequest>) => void,
 ): Promise<UnlistenFn> {
-  return listen<ConfirmRequest>("chat-confirm", (e) => cb(e.payload));
+  return listen<TurnEventEnvelope<ConfirmRequest>>("chat-confirm", (e) =>
+    cb(e.payload),
+  );
+}
+/// 任务实体状态变化（super-agent P2）：后端每次落库后广播最新行。
+export function onTaskUpdate(cb: (t: AgentTaskDto) => void): Promise<UnlistenFn> {
+  return listen<AgentTaskDto>("task-update", (e) => cb(e.payload));
+}
+/// 任务面板数据源：最近任务列表（最近更新在前）。
+export function listAgentTasks(limit?: number): Promise<AgentTaskDto[]> {
+  return invoke<AgentTaskDto[]>("list_agent_tasks", { limit: limit ?? null });
 }
 /// Starts a turn and resolves with its id — needed to cancel it or answer a
 /// confirmation while it is still running.

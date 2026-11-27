@@ -660,6 +660,90 @@ button, input, select, textarea { font: inherit; color: inherit; }
   gap: 4px;
   user-select: none;
 }
+/* "加载失败：原因 重试" 行：原因单行省略（悬停看全文），警示色与空态区分 */
+.tree-failed-child {
+  opacity: 0.9;
+}
+.tree-failed-msg {
+  color: var(--danger-500);
+  font-style: normal;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* "加载失败 · 重试" 行内重试入口：非斜体、品牌色，与空态文案区分开 */
+.tree-retry {
+  font-style: normal;
+  color: var(--brand);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+/* 悬停失败行显示的完整错误浮层（portal 到 body，fixed 定位不受侧栏裁剪）。
+   可交互：鼠标可移入选中复制文字（关闭逻辑见 Tree.tsx 的 relatedTarget 判断） */
+.tree-fail-tip {
+  position: fixed;
+  z-index: 120;
+  width: 400px;
+  max-width: calc(100vw - 16px);
+  padding: 8px 10px;
+  background: var(--panel-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-pop);
+  animation: pop-in var(--t-fast);
+}
+.tree-fail-tip-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: var(--fw-semibold);
+  color: var(--danger-500);
+}
+.tree-fail-tip-flag { flex-shrink: 0; }
+.tree-fail-tip-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tree-fail-tip-copy {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  font-size: 10px;
+  font-weight: var(--fw-normal);
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  user-select: none;
+}
+.tree-fail-tip-copy:hover {
+  color: var(--brand);
+  border-color: var(--brand);
+}
+.tree-fail-tip-body {
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-all;
+  cursor: text;
+  user-select: text;
+}
+.tree-retry:hover {
+  text-decoration: underline;
+}
 
 /* Filter box shown at the top of a table/column-heavy folder so an 8000-table
    database can be narrowed without rendering every node. Laid out as a search
@@ -3866,12 +3950,24 @@ th.col-selected { background: var(--sel-col-bg) !important; color: var(--text-pr
   align-items: center;
   gap: 5px;
 }
-/* AI 写语句代码块下方的「执行 / 不执行」操作条 */
+/* AI 写语句代码块底部的「执行 / 不执行」操作条 */
 .md-code-exec {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
-  margin: 2px 0 4px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--bg-elevated);
+}
+.md-code-exec.done-row {
+  justify-content: center;
+  padding: 4px 10px;
+}
+.md-code-exec-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
 }
 .md-code-exec-btn {
   display: inline-flex;
@@ -14436,3 +14532,375 @@ select.kb-input option {
 
 
 
+
+/* --- Agent 任务面板（super-agent Ticket 桌面版，P2） ---------------------- */
+
+.task-btn-wrap {
+  position: relative;
+  display: inline-block;
+}
+
+.task-badge {
+  position: absolute;
+  top: -7px;
+  right: -9px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--danger, #e5484d);
+  color: #fff;
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
+  font-weight: 600;
+}
+
+.agent-tasks-modal {
+  width: 560px;
+}
+
+.agent-tasks-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.agent-tasks-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.agent-tasks-sub {
+  font-size: 12px;
+  flex: 1;
+}
+
+.agent-tasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  min-height: 60px;
+}
+
+.agent-tasks-empty {
+  padding: 18px 0;
+  text-align: center;
+}
+
+.agent-task-row {
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-inset, rgba(127, 127, 127, 0.06));
+}
+
+.agent-task-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-task-status {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.agent-task-status.tone-warn {
+  color: var(--danger, #e5484d);
+  border-color: currentColor;
+  background: rgba(229, 72, 77, 0.08);
+}
+
+.agent-task-status.tone-run {
+  color: var(--accent, #3b82f6);
+  border-color: currentColor;
+  background: rgba(59, 130, 246, 0.08);
+}
+
+.agent-task-status.tone-ok {
+  color: var(--success, #30a46c);
+  border-color: transparent;
+}
+
+.agent-task-status.tone-dim {
+  color: var(--text-dim, #888);
+  border-color: transparent;
+}
+
+.agent-task-spinner {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  animation: task-spin 0.9s linear infinite;
+}
+
+@keyframes task-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.agent-task-title {
+  flex: 1;
+  font-size: 13px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-task-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-dim, #888);
+}
+
+.agent-task-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-task-meta .link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent, #3b82f6);
+  font-size: 12px;
+  cursor: pointer;
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-task-meta .mini-btn {
+  background: none;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  padding: 1px 10px;
+  font-size: 12px;
+  color: var(--text-secondary, #aaa);
+  cursor: pointer;
+}
+
+.agent-task-meta .mini-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--text-dim, #888);
+}
+
+.agent-task-detail {
+  border-top: 1px dashed var(--border-soft);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-task-error {
+  font-size: 12px;
+  color: var(--danger, #e5484d);
+}
+
+.agent-task-result {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  color: var(--text-secondary, #aaa);
+  background: var(--bg-inset, rgba(127, 127, 127, 0.06));
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.agent-task-query {
+  font-size: 12px;
+  color: var(--text-dim, #888);
+}
+
+/* --- 会话栏（数据库主工作区，按 连接·数据库 分组） ----------------------- */
+
+.chat-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.chat-body.no-rail .conv-rail {
+  display: none;
+}
+
+.chat-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.conv-rail {
+  width: 224px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-surface);
+}
+
+.conv-rail-head {
+  padding: 8px 8px 4px;
+}
+
+.conv-rail .conv-search {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.conv-rail-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 6px 8px;
+}
+
+.conv-rail-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.conv-rail-list::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
+}
+
+.conv-group {
+  margin-bottom: 6px;
+}
+
+.conv-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px 3px;
+  font-size: 11px;
+  position: sticky;
+  top: 0;
+  background: var(--bg-surface);
+  z-index: 1;
+}
+
+.conv-group-conn {
+  color: var(--text-dim, #888);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 110px;
+}
+
+.conv-group-db {
+  color: var(--brand);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conv-rail .conv-item {
+  padding: 5px 6px;
+}
+
+.conv-rail-new {
+  margin: 6px;
+  padding: 6px 0;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: none;
+  color: var(--text-dim, #888);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.conv-rail-new:hover {
+  color: var(--text-primary);
+  border-color: var(--brand);
+}
+
+/* 胶囊上的库归属副标签 */
+.conv-db {
+  font-size: 11px;
+  color: var(--brand);
+  background: rgba(127, 127, 127, 0.1);
+  padding: 0 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 140px;
+}
+
+/* --- 会话栏分组折叠 ------------------------------------------------------ */
+
+.conv-group-head {
+  /* 组头从 div 改为 button：重置按钮默认样式，保留 flex 行为 */
+  width: 100%;
+  background: none;
+  border: none;
+  padding: 5px 6px 3px;
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.conv-group-head:hover {
+  background: rgba(127, 127, 127, 0.08);
+}
+
+.conv-group-caret {
+  flex-shrink: 0;
+  width: 12px;
+  color: var(--text-dim, #888);
+  font-size: 9px;
+  line-height: 1;
+}
+
+.conv-group-count {
+  margin-left: auto;
+  flex-shrink: 0;
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.15);
+  color: var(--text-dim, #888);
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
+}
+
+.conv-group-head.collapsed .conv-group-count {
+  background: rgba(127, 127, 127, 0.28);
+  color: var(--text-secondary, #aaa);
+}
+
+.conv-group-head.collapsed {
+  opacity: 0.85;
+}

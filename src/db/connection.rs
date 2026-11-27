@@ -434,9 +434,18 @@ impl ConnectionStore {
     pub fn create_conversation(
         &self,
         conn_id: Option<&str>,
+        db: Option<&str>,
         title: Option<&str>,
     ) -> Result<String> {
-        self.storage.create_conversation(conn_id, title)
+        self.storage.create_conversation(conn_id, db, title)
+    }
+    pub fn update_conversation_binding(
+        &self,
+        id: &str,
+        conn_id: Option<&str>,
+        db: Option<&str>,
+    ) -> Result<bool> {
+        self.storage.update_conversation_binding(id, conn_id, db)
     }
     pub fn rename_conversation(&self, id: &str, title: &str) -> Result<()> {
         self.storage.rename_conversation(id, title)

@@ -14,6 +14,7 @@ import {
   api,
   cancelTurn,
   chatTurn,
+  listAgentTasks,
   onChatConfirm,
   onChatDone,
   onChatError,
@@ -21,6 +22,7 @@ import {
   onChatToken,
   onChatTool,
   onChatUsage,
+  onTaskUpdate,
   resolveConfirm,
 } from "./api";
 import type {
@@ -58,6 +60,7 @@ import type {
   TreeModel,
   VendorPreset,
   FilterCondition,
+  AgentTaskDto,
 } from "./types";
 import { getEnvEffectiveType } from "./types";
 import { createEditor, splitStatements, type EditorHandle } from "./editor-cm6";
@@ -83,6 +86,7 @@ import { InlineFilterRow } from "./components/InlineFilterRow";
 import { QuickOpenModal } from "./components/QuickOpenModal";
 import { DbMemoryModal } from "./components/DbMemoryModal";
 import { AgentTraceModal } from "./components/AgentTraceModal";
+import { AgentTasksModal } from "./components/AgentTasksModal";
 import { McpInstallModal } from "./components/McpInstallModal";
 import { SimpleGroupedSelect } from "./components/SimpleGroupedSelect";
 import { DbScriptsManager } from "./components/DbScriptsManager";
@@ -396,42 +400,45 @@ function CodeBlock({
           </button>
         </div>
       </div>
-      {canExecute && isWrite && execState !== "dismissed" && (
+      <pre>{children}</pre>
+      {/* 写操作执行确认条：放在代码**底部**——用户读完 SQL 再决定执行与否；
+          折叠态隐藏（还没看到完整 SQL，此时要求决策为时过早，也避免与
+          底部渐变展开蒙层互相遮挡）。 */}
+      {canExecute && isWrite && !collapsed && execState !== "dismissed" && execState !== "done" && (
         <div className="md-code-exec">
-          {execState === "done" ? (
-            <span className="md-code-exec-done">✓ 已执行，结果见下方 toast</span>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="md-code-exec-btn exec"
-                disabled={execState === "running"}
-                title="在绑定的连接/库上执行这条 SQL（写操作仍会走确认弹窗）"
-                onClick={async () => {
-                  setExecState("running");
-                  try {
-                    await onExecute!(codeText);
-                    setExecState("done");
-                  } catch {
-                    setExecState("idle");
-                  }
-                }}
-              >
-                {execState === "running" ? "执行中…" : "▶ 执行"}
-              </button>
-              <button
-                type="button"
-                className="md-code-exec-btn dismiss"
-                title="不执行这条 SQL"
-                onClick={() => setExecState("dismissed")}
-              >
-                不执行
-              </button>
-            </>
-          )}
+          <button
+            type="button"
+            className="md-code-exec-btn exec"
+            disabled={execState === "running"}
+            title="在绑定的连接/库上执行这条 SQL（写操作仍会走确认弹窗）"
+            onClick={async () => {
+              setExecState("running");
+              try {
+                await onExecute!(codeText);
+                setExecState("done");
+              } catch {
+                setExecState("idle");
+              }
+            }}
+          >
+            {execState === "running" ? "执行中…" : "▶ 执行"}
+          </button>
+          <button
+            type="button"
+            className="md-code-exec-btn dismiss"
+            title="不执行这条 SQL"
+            onClick={() => setExecState("dismissed")}
+          >
+            不执行
+          </button>
+          <span className="md-code-exec-hint">写操作，请先核对影响范围</span>
         </div>
       )}
-      <pre>{children}</pre>
+      {canExecute && isWrite && execState === "done" && (
+        <div className="md-code-exec done-row">
+          <span className="md-code-exec-done">✓ 已执行，结果见下方 toast</span>
+        </div>
+      )}
       {collapsed && isLong && (
         <div className="md-code-expand-bar" onClick={() => setCollapsed(false)} title={isSql ? "点击展开完整 SQL" : "点击展开完整代码"}>
           <span className="md-code-expand-btn">
@@ -1836,21 +1843,51 @@ export function App() {
   chatRef.current = chat;
   const convIdRef = useRef<string | null>(null);
   convIdRef.current = convId;
-  /// Snapshot of the *current turn's* items (ref card + user + plan + assistant
-  /// placeholder), tagged with the conversation it belongs to. Refilled on
-  /// sendChat, extended by plan/token events, and appended to the store on
-  /// chat-done — exactly the §5.2 persistence window. Tagging the conv id
-  /// stops a mid-stream conversation switch from persisting under the new one.
-  const turnItemsRef = useRef<{ convId: string | null; items: ChatItem[] }>({
-    convId: null,
-    items: [],
-  });
+  /// `convs` 的 ref 镜像：switchConv（useCallback，空依赖事件桥）需要读到
+  /// 最新会话列表来恢复目标会话的 (连接, 库) 绑定，闭包 state 会过期。
+  const convsRef = useRef<ConversationSummary[]>([]);
+  convsRef.current = convs;
+  /// 进行中任务（turn）的本地缓冲，按会话 id 键控（super-agent P2 并行任务）。
+  /// 每个缓冲镜像旧 turnItemsRef 的单轮快照语义——ref 卡 + user 消息 + 流式
+  /// assistant（plan/tools/usage 挂到最后一条 assistant 上），chat-done 时统一
+  /// 补丁后落库并删除。同会话后端保证一次只有一个活动 turn，所以 conv_id
+  /// 即唯一键；切走会话缓冲保留，切回时用它把进行中的流重新铺到视图上。
+  const turnBufsRef = useRef<Map<string, TurnBuf>>(new Map());
+  /// 任务面板（super-agent Ticket 桌面版）：task-update 事件驱动 + 打开时全量拉取。
+  const [agentTasks, setAgentTasks] = useState<AgentTaskDto[]>([]);
+  const [tasksOpen, setTasksOpen] = useState(false);
   /// Pending @-mention cards staged on the composer (P1, §6.1).
   const [pendingConvRefs, setPendingConvRefs] = useState<ConvRefCard[]>([]);
-  /// Conversation selector dropdown state.
-  const [convOpen, setConvOpen] = useState(false);
+  /// 会话栏搜索词（数据库主工作区分组列表过滤）。
   const [convSearch, setConvSearch] = useState("");
-  const convWrapRef = useRef<HTMLDivElement | null>(null);
+  /// 会话栏（可收起）开合态，localStorage 记忆；默认展开——切会话是一级操作。
+  const [convRailOpen, setConvRailOpen] = useState(
+    () => localStorage.getItem("cq_conv_rail") !== "0",
+  );
+  /// 会话栏分组的折叠态（键 = `connId::db` 组键），localStorage 记忆：
+  /// 库多的用户每次都要重新折同一批组太烦。收起的组在组头显示会话数。
+  const [collapsedConvGroups, setCollapsedConvGroups] = useState<Set<string>>(
+    () => {
+      try {
+        return new Set(
+          JSON.parse(localStorage.getItem("cq_conv_collapsed") ?? "[]") as string[],
+        );
+      } catch {
+        return new Set();
+      }
+    },
+  );
+  const toggleConvGroup = (key: string) => {
+    setCollapsedConvGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      try {
+        localStorage.setItem("cq_conv_collapsed", JSON.stringify([...next]));
+      } catch {}
+      return next;
+    });
+  };
   /// @-mention picker: open flag + filtered list cursor.
   const [atOpen, setAtOpen] = useState(false);
   const [atFilter, setAtFilter] = useState("");
@@ -7279,40 +7316,63 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selId]);
 
+  /// 从缓冲表同步前台会话的进行中状态：streaming / turnIdRef / sendingRef
+  /// 都表示「当前打开的会话」是否还有活动任务（super-agent P2：跨会话并行
+  /// 后它们不再是全局单值，切会话时按目标会话重算）。
+  const syncForeground = useCallback(() => {
+    const key = convIdRef.current ?? "";
+    const buf = turnBufsRef.current.get(key);
+    turnIdRef.current = buf?.turnId ?? null;
+    setStreaming(!!buf);
+    sendingRef.current = !!buf;
+  }, []);
+
   /// Load one conversation's transcript into the chat panel.
   const switchConv = useCallback(
     async (id: string) => {
       try {
         convIdRef.current = id;
         setConvId(id);
-        setConvOpen(false);
-        // A turn still streaming belongs to its old conversation; dropping the
-        // snapshot here prevents it from being persisted under the new one.
-        turnItemsRef.current = { convId: null, items: [] };
+        // 恢复该会话绑定的 (连接, 数据库) 到聊天面板——会话属于哪个库，
+        // 切过去就跟着用哪个库（数据库主工作区）。
+        const target = convsRef.current.find((c) => c.id === id);
+        if (target?.conn_id) {
+          setChatConnId(target.conn_id);
+          setChatDb(target.db ?? null);
+        }
         setChat([]);
         const d = await api.getConversation(id, 0, 200);
         setChat(storedToChat(d.messages));
+        // 目标会话若有进行中的任务，把已缓冲的流（user 消息 + 计划卡 +
+        // 已到达的 token）重新铺回视图，后续 token 继续实时渲染。
+        const buf = turnBufsRef.current.get(id);
+        if (buf) setChat((prev) => [...prev, ...buf.items]);
+        syncForeground();
       } catch (e) {
         showToast("加载会话失败: " + String(e));
       }
     },
-    [showToast],
+    [showToast, syncForeground],
   );
 
-  /// Create a fresh conversation bound to the current connection and switch to
-  /// it. The user can rename it later (hover 重命名).
+  /// Create a fresh conversation bound to the chat panel's current
+  /// (connection, database) and switch to it. The user can rename it later
+  /// (hover 重命名). 绑定落在会话上（数据库主工作区分组键）。
   const newConv = async () => {
     try {
-      const id = await api.createConversation(selId || null);
+      const id = await api.createConversation(
+        chatConnId ?? selId ?? null,
+        chatDb ?? null,
+        null
+      );
       // Update the ref *before* loadConvs: setState is async, and loadConvs'
       // validity check reads convIdRef — a stale value would switch right back
       // to the old conversation.
       convIdRef.current = id;
       setConvId(id);
-      setConvOpen(false);
-      turnItemsRef.current = { convId: null, items: [] };
       setChat([]);
       setPendingConvRefs([]);
+      syncForeground();
       await loadConvs();
     } catch (e) {
       showToast("新建会话失败: " + String(e));
@@ -7333,13 +7393,17 @@ export function App() {
   const deleteConv = async (c: ConversationSummary) => {
     if (!(await confirmAsync(`删除会话「${c.title}」？消息将一并删除。`))) return;
     try {
+      // 该会话若还有进行中的任务，先取消并丢弃缓冲——否则 done 事件会把
+      // 结果落库到一个已删除的会话里。
+      const buf = turnBufsRef.current.get(c.id);
+      if (buf?.turnId) await cancelTurn(buf.turnId).catch(() => {});
+      turnBufsRef.current.delete(c.id);
       const wasCurrent = convId === c.id;
       await api.deleteConversation(c.id);
-      setConvOpen(false);
       if (wasCurrent) {
-        turnItemsRef.current = { convId: null, items: [] };
         setChat([]);
         setPendingConvRefs([]);
+        syncForeground();
       }
       const list = await loadConvs();
       // §5.1: deleting the current conversation falls back to the most recent
@@ -7347,6 +7411,22 @@ export function App() {
       if (wasCurrent && list[0]) await switchConv(list[0].id);
     } catch (e) {
       showToast("删除失败: " + String(e));
+    }
+  };
+
+  /// 任务面板操作：切到任务所属会话；带 prefill（重跑）时把原始问题回填
+  /// 输入框，由用户确认后再发送——比静默重发更符合「人的注意力」原则。
+  const openTaskConv = async (t: AgentTaskDto, prefill?: string) => {
+    setTasksOpen(false);
+    if (t.conv_id) {
+      await switchConv(t.conv_id);
+    }
+    if (prefill) {
+      const input = document.getElementById("chat-input") as HTMLTextAreaElement | null;
+      if (input) {
+        input.value = prefill;
+        input.focus();
+      }
     }
   };
 
@@ -7372,6 +7452,15 @@ export function App() {
     return convs.find((c) => c.id === convId)?.title ?? "新会话";
   };
 
+  /// 胶囊上的库归属副标签：「连接 · 库」——当前会话属于哪个数据库一眼可见。
+  const currentConvDbLabel = () => {
+    const c = convs.find((x) => x.id === convId);
+    const conn = c?.conn_name ?? "";
+    const db = c?.db ?? "";
+    if (!conn && !db) return "";
+    return db ? `${conn} · ${db}` : conn;
+  };
+
   /// Relative time for the selector rows (e.g. "5 分钟前" / "3 天前").
   const relTime = (ts: number) => {
     const s = Math.max(0, Date.now() / 1000 - ts);
@@ -7380,25 +7469,6 @@ export function App() {
     if (s < 86400) return Math.floor(s / 3600) + " 小时前";
     return Math.floor(s / 86400) + " 天前";
   };
-
-  // Close the conversation selector on outside click / Escape.
-  useEffect(() => {
-    if (!convOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (convWrapRef.current && !convWrapRef.current.contains(e.target as Node)) {
-        setConvOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConvOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [convOpen]);
 
   // Load the conversation list. Runs on mount (fresh install → auto-creates
   // the default conversation, §5.3) and again when the active connection
@@ -7486,16 +7556,38 @@ export function App() {
     setPendingConvRefs((prev) => prev.filter((_, j) => j !== i));
 
   /// Selector rows: search-filtered, newest-first.
-  const convFiltered = useMemo(() => {
+  /// 会话栏分组（数据库主工作区）：按 (连接, 库) 分组——组头一眼看出会话
+  /// 属于哪个库；组内按最近更新排，组间按组内最新会话排。搜索同时匹配
+  /// 标题/连接名/库名。
+  const convGroups = useMemo(() => {
     const q = convSearch.trim().toLowerCase();
     const base = q
       ? convs.filter(
           (c) =>
             c.title.toLowerCase().includes(q) ||
-            (c.conn_name ?? "").toLowerCase().includes(q),
+            (c.conn_name ?? "").toLowerCase().includes(q) ||
+            (c.db ?? "").toLowerCase().includes(q),
         )
       : convs;
-    return [...base].sort((a, b) => b.updated - a.updated);
+    const sorted = [...base].sort((a, b) => b.updated - a.updated);
+    const groups: {
+      key: string;
+      connName: string;
+      db: string | null;
+      items: ConversationSummary[];
+    }[] = [];
+    for (const c of sorted) {
+      const connName = c.conn_name ?? "未绑定连接";
+      const db = c.db ?? null;
+      const key = `${c.conn_id ?? "_"}::${db ?? "_"}`;
+      let g = groups.find((x) => x.key === key);
+      if (!g) {
+        g = { key, connName, db, items: [] };
+        groups.push(g);
+      }
+      g.items.push(c);
+    }
+    return groups;
   }, [convs, convSearch]);
 
   /// @-mention candidates:
@@ -7667,9 +7759,16 @@ export function App() {
     // Stamp the conn/db this turn runs against — chat-done attaches it to the
     // final assistant message so the reply remembers its database context.
     turnBindingRef.current = { conn_id: targetConnId, db: targetDb };
-    // §5.2 snapshot: everything this turn will append to the store. Plan cards
-    // and token-streamed assistant text extend it via the event listeners.
-    turnItemsRef.current = { convId, items: [...next, { role: "assistant", content: "" }] };
+    // §5.2 快照升级为按会话键控的任务缓冲（super-agent P2）：一切本 turn 会
+    // 追加到 store 的内容（ref 卡、user、plan、流式 assistant）都进缓冲，
+    // chat-done 统一补丁落库。会话切走缓冲保留，切回可恢复显示。
+    const bufKey = convId ?? "";
+    turnBufsRef.current.set(bufKey, {
+      turnId: null,
+      convId,
+      items: [...next, { role: "assistant", content: "" }],
+      usage: null,
+    });
     try {
       // The chat log is a human transcript, not the model's context. Plan and
       // ref cards and tool breadcrumbs are display-only: neither `plan` nor
@@ -7704,7 +7803,7 @@ export function App() {
         }
       }
       // The chat's conn context lives in `targetConnId` (inherited from assistant or session).
-      turnIdRef.current = await chatTurn(
+      const tid = await chatTurn(
         targetConnId,
         targetDb,
         history,
@@ -7713,10 +7812,42 @@ export function App() {
         convRefs,
         activeAssistant?.id ?? null
       );
+      // invoke 返回前事件可能已到达：此刻把 turn_id 回填到缓冲；前台引用
+      // 按当前打开的会话重算（等待期间用户可能已切走）。
+      const buf = turnBufsRef.current.get(bufKey);
+      if (buf) buf.turnId = tid;
+      syncForeground();
+      // 数据库主工作区 · 绑定跟随：本轮实际使用的 (连接, 库) 若与会话记录
+      // 不同，把会话迁移到新分组（fire-and-forget，失败不打断对话）。
+      if (convId) {
+        const cur = convsRef.current.find((c) => c.id === convId);
+        const nextDb = targetDb ?? null;
+        if (
+          cur &&
+          ((cur.conn_id ?? null) !== (targetConnId ?? null) ||
+            (cur.db ?? null) !== nextDb)
+        ) {
+          api
+            .updateConversationDb(convId, targetConnId, nextDb)
+            .then((ok) => {
+              if (!ok) return;
+              setConvs((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? { ...c, conn_id: targetConnId, db: nextDb }
+                    : c,
+                ),
+              );
+            })
+            .catch(() => {});
+        }
+      }
     } catch (e) {
-      setStreaming(false);
-      sendingRef.current = false;
-      turnIdRef.current = null;
+      // 任务从未启动：撤掉「我们的」缓冲（还没拿到 turn_id 的那个）并复位
+      // 前台状态，归还引用与附件供重试。
+      const buf = turnBufsRef.current.get(bufKey);
+      if (buf && !buf.turnId) turnBufsRef.current.delete(bufKey);
+      syncForeground();
       // Hand the references back so the user can retry without re-selecting.
       setPendingRefs((prev) => (prev.length > 0 ? prev : refs));
       setPendingConvRefs((prev) => (prev.length > 0 ? prev : convRefs));
@@ -7987,7 +8118,25 @@ export function App() {
       if (disposed) u();
       else unlisteners.push(u);
     };
-    onChatToken((t) => {
+    // 事件路由（super-agent P2）：先落到所属会话的任务缓冲（持久化事实源，
+    // 键 = conv_id），再决定是否进当前视图——后台会话的 token 不串流进前台。
+    const isForegroundConv = (cid: string | null) =>
+      (cid ?? "") === (convIdRef.current ?? "");
+    onChatToken((ev) => {
+      const t = ev.data;
+      const buf = turnBufsRef.current.get(ev.conv_id ?? "");
+      if (buf) {
+        const items = [...buf.items];
+        const lastIdx = items.length - 1;
+        if (lastIdx >= 0 && items[lastIdx].role === "assistant") {
+          const last = items[lastIdx];
+          items[lastIdx] = { ...last, content: last.content + t };
+        } else {
+          items.push({ role: "assistant", content: t, plan: undefined, tools: [] });
+        }
+        buf.items = items;
+      }
+      if (!isForegroundConv(ev.conv_id)) return;
       // 严格追加到当前正在进行的本轮 assistant 消息，绝不向历史轮次逆向匹配
       setChat((prev) => {
         if (prev.length === 0) return prev;
@@ -8001,20 +8150,21 @@ export function App() {
         }
         return next;
       });
-      // Keep the persistence snapshot in step so chat-done writes the full text.
-      const snap = turnItemsRef.current;
-      const items = [...snap.items];
-      const lastIdx = items.length - 1;
-      if (lastIdx >= 0 && items[lastIdx].role === "assistant") {
-        const last = items[lastIdx];
-        items[lastIdx] = { ...last, content: (last as any).content + t };
-      } else {
-        items.push({ role: "assistant", content: t });
-      }
-      turnItemsRef.current = { convId: snap.convId, items };
     }).then(safe);
 
-    onChatTool((t) => {
+    onChatTool((ev) => {
+      const t = ev.data;
+      const buf = turnBufsRef.current.get(ev.conv_id ?? "");
+      if (buf) {
+        const items = [...buf.items];
+        const lastIdx = items.length - 1;
+        if (lastIdx >= 0 && items[lastIdx].role === "assistant") {
+          const last = items[lastIdx];
+          items[lastIdx] = { ...last, tools: [...(last.tools || []), t] };
+        }
+        buf.items = items;
+      }
+      if (!isForegroundConv(ev.conv_id)) return;
       // 动态矫正本轮实际执行的数据库上下文（智能多库路由动态感知）
       const m = /^execute_query「[\s\S]+?」→\s*([^·:]+?)(?:\s*·\s*([^:]+?))?:\s*(.*)$/.exec(t);
       if (m) {
@@ -8033,24 +8183,25 @@ export function App() {
         const lastIdx = next.length - 1;
         if (next[lastIdx].role === "assistant") {
           const last = next[lastIdx];
-          const tools = [...(last.tools || []), t];
-          next[lastIdx] = { ...last, tools };
+          next[lastIdx] = { ...last, tools: [...(last.tools || []), t] };
         }
         return next;
       });
-      const snap = turnItemsRef.current;
-      const items = [...snap.items];
-      const lastIdx = items.length - 1;
-      if (lastIdx >= 0 && items[lastIdx].role === "assistant") {
-        const last = items[lastIdx];
-        const tools = [...((last as any).tools || []), t];
-        items[lastIdx] = { ...(last as any), tools };
-      }
-      turnItemsRef.current = { convId: snap.convId, items };
     }).then(safe);
 
     // 计划步骤直接挂载到当前本轮 assistant 消息的 plan 数组
-    onChatPlan((steps) => {
+    onChatPlan((ev) => {
+      const steps = ev.data;
+      const buf = turnBufsRef.current.get(ev.conv_id ?? "");
+      if (buf) {
+        const items = [...buf.items];
+        const lastIdx = items.length - 1;
+        if (lastIdx >= 0 && items[lastIdx].role === "assistant") {
+          items[lastIdx] = { ...items[lastIdx], plan: steps } as any;
+        }
+        buf.items = items;
+      }
+      if (!isForegroundConv(ev.conv_id)) return;
       setChat((prev) => {
         if (prev.length === 0) return prev;
         const next = [...prev];
@@ -8061,50 +8212,59 @@ export function App() {
         }
         return next;
       });
-      const snap = turnItemsRef.current;
-      const items = [...snap.items];
-      const lastIdx = items.length - 1;
-      if (lastIdx >= 0 && items[lastIdx].role === "assistant") {
-        const last = items[lastIdx];
-        items[lastIdx] = { ...last, plan: steps } as any;
-      }
-      turnItemsRef.current = { convId: snap.convId, items };
     }).then(safe);
-    onChatConfirm((req) => {
-      setConfirmQueue((prev) => [...prev, req]);
+    onChatConfirm((ev) => {
+      // 写确认是全局模态：后台任务触发的确认走同一队列，答复按 turn_id
+      // 定向（answerConfirm → resolveConfirm(turn_id,…)），不会串任务。
+      setConfirmQueue((prev) => [...prev, ev.data]);
     }).then(safe);
-    let latestUsage: TokenUsage | null = null;
-    onChatUsage((u) => {
+    onChatUsage((ev) => {
+      const u = ev.data;
       if (!u.total_tokens) return;
-      latestUsage = u;
+      const buf = turnBufsRef.current.get(ev.conv_id ?? "");
+      if (buf) {
+        buf.usage = u;
+        const items = [...buf.items];
+        const lastIdx = items.length - 1;
+        if (lastIdx >= 0 && items[lastIdx].role === "assistant") {
+          items[lastIdx] = { ...items[lastIdx], usage: u } as any;
+        }
+        buf.items = items;
+      }
+      if (!isForegroundConv(ev.conv_id)) return;
       setChat((prev) => {
         const next = [...prev];
         const lastIdx = next.length - 1;
         if (lastIdx >= 0 && next[lastIdx].role === "assistant") {
-          next[lastIdx] = { ...next[lastIdx], usage: u };
+          next[lastIdx] = { ...next[lastIdx], usage: u } as any;
         }
         return next;
       });
-      const snap = turnItemsRef.current;
-      const items = snap.items.map((m, i, arr) => {
-        if (i === arr.length - 1 && m.role === "assistant") {
-          return { ...m, usage: u };
-        }
-        return m;
-      });
-      turnItemsRef.current = { convId: snap.convId, items };
     }).then(safe);
-    onChatDone(() => {
-      setStreaming(false);
-      sendingRef.current = false;
-      turnIdRef.current = null;
-      setConfirmQueue([]);
+    onChatDone((ev) => {
+      // 仅清本 turn 的待确认项；其他并行任务的确认保持（super-agent P2）。
+      setConfirmQueue((prev) => prev.filter((c) => c.turn_id !== ev.turn_id));
 
+      const bufKey = ev.conv_id ?? "";
+      const buf = turnBufsRef.current.get(bufKey);
+      const isForegroundTurn = ev.turn_id === turnIdRef.current;
+      if (isForegroundTurn) {
+        setStreaming(false);
+        sendingRef.current = false;
+        turnIdRef.current = null;
+      }
+      if (!buf) {
+        // 没有缓冲（事件先于 invoke 返回到达的极端竞态已被 sendChat 回填
+        // 覆盖；这里兜底：按当前会话重算前台状态）。
+        syncForeground();
+        return;
+      }
+
+      const failed = ev.status !== "done";
       // If provider never reported usage, estimate from text
-      let finalUsage = latestUsage;
-      const snap = turnItemsRef.current;
+      let finalUsage = buf.usage;
       if (!finalUsage) {
-        const inText = snap.items
+        const inText = buf.items
           .filter(
             (m) => m.role === "user" || m.role === "plan" || m.role === "ref",
           )
@@ -8114,7 +8274,7 @@ export function App() {
             return m.content;
           })
           .join("\n");
-        const outText = snap.items
+        const outText = buf.items
           .filter((m) => m.role === "assistant")
           .map((m) => m.content)
           .join("\n");
@@ -8129,14 +8289,13 @@ export function App() {
           };
         }
       }
-      latestUsage = null;
 
       // Stamp this turn's conn/db context onto the final assistant reply, so
       // the message remembers which database its SQL targets (shown as a chip
       // under the message and used by SQL import to locate the connection).
       // 优先从本轮真实执行的 execute_query 工具调用中提取目标连接与数据库
       let executedBinding: ChatDbBinding | null = null;
-      const lastAssistant = snap.items[snap.items.length - 1];
+      const lastAssistant = buf.items[buf.items.length - 1];
       const toolsList = (lastAssistant as any)?.tools as string[] | undefined;
       if (toolsList && toolsList.length > 0) {
         for (let i = toolsList.length - 1; i >= 0; i--) {
@@ -8153,42 +8312,42 @@ export function App() {
         }
       }
 
-      const turnBinding = executedBinding || turnBindingRef.current;
-      turnBindingRef.current = null;
+      const turnBinding = executedBinding || (isForegroundTurn ? turnBindingRef.current : null);
+      if (isForegroundTurn) turnBindingRef.current = null;
 
-      // Front-end fallback: ensure assistant message has content and usage attached
-      setChat((prev) => {
-        if (prev.length === 0) return prev;
-        const next = [...prev];
-        const lastIdx = next.length - 1;
-        if (next[lastIdx].role === "assistant") {
-          const item = next[lastIdx];
-          const content = item.content.trim() === "" ? "（操作完成，未生成额外说明）" : item.content;
-          const usage = ("usage" in item && item.usage) || finalUsage || undefined;
-          const dbBinding = ("dbBinding" in item && item.dbBinding) || turnBinding || undefined;
-          next[lastIdx] = { ...item, content, usage, dbBinding };
-        }
-        return next;
-      });
+      // 视图最终补丁：该会话正打开才改 chat state；切走的不动（切回时走
+      // 落库回读，内容一致）。
+      if (isForegroundConv(ev.conv_id)) {
+        setChat((prev) => {
+          if (prev.length === 0) return prev;
+          const next = [...prev];
+          const lastIdx = next.length - 1;
+          if (next[lastIdx].role === "assistant") {
+            const item = next[lastIdx];
+            const content = !failed && item.content.trim() === "" ? "（操作完成，未生成额外说明）" : item.content;
+            const usage = ("usage" in item && item.usage) || finalUsage || undefined;
+            const dbBinding = ("dbBinding" in item && item.dbBinding) || turnBinding || undefined;
+            next[lastIdx] = { ...item, content, usage, dbBinding };
+          }
+          return next;
+        });
+      }
 
-      const convId_ = snap.convId;
-      turnItemsRef.current = { convId: null, items: [] };
-      const patchedItems = snap.items.map((m, i, arr) => {
+      // §5.2 持久化（按任务缓冲）：patched 后写入所属会话，成功即刷新会话
+      // 列表——后台完成的会话重新打开时就能看到完整结果。
+      const patchedItems = buf.items.map((m, i, arr) => {
         if (i === arr.length - 1 && m.role === "assistant") {
-          const content = m.content.trim() === "" ? "（操作完成，未生成额外说明）" : m.content;
+          const content = !failed && m.content.trim() === "" ? "（操作完成，未生成额外说明）" : m.content;
           const usage = (m as any).usage || finalUsage || undefined;
           const dbBinding = (m as any).dbBinding || turnBinding || undefined;
           return { ...m, content, usage, dbBinding };
         }
         return m;
       });
-      const patchedSnap = {
-        convId: snap.convId,
-        items: patchedItems,
-      };
+      turnBufsRef.current.delete(bufKey);
 
-      if (convId_) {
-        const msgs: NewChatMessage[] = patchedSnap.items
+      if (ev.conv_id) {
+        const msgs: NewChatMessage[] = patchedItems
           .filter((m) => !(m.role === "assistant" && m.content.trim() === ""))
           .map((m) => {
             if (m.role === "ref") {
@@ -8214,18 +8373,37 @@ export function App() {
           });
         if (msgs.length > 0) {
           api
-            .appendChatMessages(convId_, msgs)
+            .appendChatMessages(ev.conv_id, msgs)
             .then(() => loadConvs())
             .catch((e) => showToast("消息保存失败: " + String(e)));
         }
       }
     }).then(safe);
-    onChatError((t) => {
-      setStreaming(false);
-      sendingRef.current = false;
-      turnIdRef.current = null;
-      turnBindingRef.current = null;
-      setChat((prev) => [...prev, { role: "tool", content: "错误: " + t }]);
+    onChatError((ev) => {
+      const buf = turnBufsRef.current.get(ev.conv_id ?? "");
+      if (buf) {
+        // 错误条目进缓冲随 chat-done 一起落库（旧实现只进视图不落库）。
+        buf.items = [...buf.items, { role: "tool", content: "错误: " + ev.data }];
+      }
+      if (ev.turn_id === turnIdRef.current) {
+        setStreaming(false);
+        sendingRef.current = false;
+        turnIdRef.current = null;
+        turnBindingRef.current = null;
+      }
+      if (isForegroundConv(ev.conv_id)) {
+        setChat((prev) => [...prev, { role: "tool", content: "错误: " + ev.data }]);
+      }
+    }).then(safe);
+    // 任务面板（super-agent Ticket）：upsert 后端广播的最新任务行。
+    onTaskUpdate((t) => {
+      setAgentTasks((prev) => {
+        const idx = prev.findIndex((x) => x.id === t.id);
+        if (idx < 0) return [t, ...prev].slice(0, 200);
+        const next = [...prev];
+        next[idx] = t;
+        return next;
+      });
     }).then(safe);
     return () => {
       disposed = true;
@@ -8237,6 +8415,13 @@ export function App() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chat]);
+
+  // 任务面板初始加载（后续由 task-update 事件增量维护；打开面板时再全量刷新）。
+  useEffect(() => {
+    listAgentTasks(100)
+      .then((ts) => setAgentTasks(ts))
+      .catch(() => {});
+  }, []);
 
   return (
     <div className="root">
@@ -8345,6 +8530,7 @@ export function App() {
           onRemoveRecentTable={removeRecentTable}
           onClearRecentTables={clearRecentTables}
           targetFocus={targetFocus}
+          onTargetFocusConsumed={() => setTargetFocus(null)}
         />
         {hasNewVersion && !updateDismissed && latestRelease && (
           <UpdateNotification
@@ -9237,80 +9423,69 @@ export function App() {
             title="拖动调整宽度 · 双击收起 Chat"
           />
           <div className="pane-head">
-            <div className="conv-select" ref={convWrapRef}>
+            <div className="conv-select">
               <button
                 className="conv-btn"
-                title="切换会话"
-                onClick={() => setConvOpen((v) => !v)}
+                title={
+                  convRailOpen
+                    ? "收起会话栏"
+                    : "展开会话栏（按 连接 · 数据库 分组）"
+                }
+                onClick={() => {
+                  const v = !convRailOpen;
+                  setConvRailOpen(v);
+                  localStorage.setItem("cq_conv_rail", v ? "1" : "0");
+                }}
               >
                 <span className="conv-title">{currentConvTitle()}</span>
-                <span className="conv-caret">▾</span>
+                {currentConvDbLabel() && (
+                  <span className="conv-db">{currentConvDbLabel()}</span>
+                )}
+                <span className="conv-caret">{convRailOpen ? "◂" : "▾"}</span>
               </button>
               <button
                 className="conv-new"
-                title="新建会话"
+                title="新建会话（挂在当前 连接 · 数据库 下）"
                 onClick={() => void newConv()}
               >
                 ＋
               </button>
-              {convOpen && (
-                <div className="conv-pop">
-                  <input
-                    className="conv-search"
-                    placeholder="搜索会话…"
-                    value={convSearch}
-                    autoFocus
-                    onChange={(e) => setConvSearch(e.target.value)}
-                  />
-                  <div className="conv-list">
-                    {convFiltered.map((c) => (
-                      <div
-                        key={c.id}
-                        className={"conv-item" + (c.id === convId ? " active" : "")}
-                        onClick={() => void switchConv(c.id)}
-                      >
-                        <div className="conv-item-main">
-                          <span className="conv-item-title">{c.title}</span>
-                          <span className="conv-item-sub">
-                            {c.conn_name ?? "全部"} · {relTime(c.updated)} ·{" "}
-                            {c.msg_count} 条
-                          </span>
-                        </div>
-                        <span className="conv-item-ops">
-                          <button
-                            type="button"
-                            title="重命名"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void renameConv(c);
-                            }}
-                          >
-                            ✎
-                          </button>
-                          <button
-                            type="button"
-                            title="删除"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void deleteConv(c);
-                            }}
-                          >
-                            🗑
-                          </button>
-                        </span>
-                      </div>
-                    ))}
-                    {convFiltered.length === 0 && (
-                      <div className="dim conv-empty">无匹配会话</div>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
             <span className="chat-status">
             {llmCfg?.enabled ? "LLM 已配置" : "LLM 未配置"} · 脱敏:
             {status.mask_enabled ? "开" : "关"}
           </span>
+          <button
+            className="icon-btn"
+            title="Agent 任务面板（并行任务、待确认与中断恢复）"
+            onClick={() => {
+              setTasksOpen(true);
+              listAgentTasks(100)
+                .then((ts) => setAgentTasks(ts))
+                .catch(() => {});
+            }}
+          >
+            <span className="task-btn-wrap">
+              🗂
+              {agentTasks.filter(
+                (t) =>
+                  t.status === "working" ||
+                  t.status === "awaiting_confirm" ||
+                  t.status === "interrupted",
+              ).length > 0 && (
+                <span className="task-badge">
+                  {
+                    agentTasks.filter(
+                      (t) =>
+                        t.status === "working" ||
+                        t.status === "awaiting_confirm" ||
+                        t.status === "interrupted",
+                    ).length
+                  }
+                </span>
+              )}
+            </span>
+          </button>
           <button
             className="icon-btn"
             title="写操作审计日志"
@@ -9350,6 +9525,87 @@ export function App() {
             ⟩
           </button>
         </div>
+        <div className={"chat-body" + (convRailOpen ? "" : " no-rail")}>
+          <aside className="conv-rail">
+            <div className="conv-rail-head">
+              <input
+                className="conv-search"
+                placeholder="搜索会话 / 库名…"
+                value={convSearch}
+                onChange={(e) => setConvSearch(e.target.value)}
+              />
+            </div>
+            <div className="conv-rail-list">
+              {convGroups.map((g) => {
+                const collapsed = collapsedConvGroups.has(g.key);
+                return (
+                <div key={g.key} className="conv-group">
+                  <button
+                    type="button"
+                    className={"conv-group-head" + (collapsed ? " collapsed" : "")}
+                    title={`${g.connName}${g.db ? " · " + g.db : ""}（${g.items.length} 个会话，点击${collapsed ? "展开" : "折叠"}）`}
+                    onClick={() => toggleConvGroup(g.key)}
+                  >
+                    <span className="conv-group-caret" aria-hidden>
+                      {collapsed ? "▸" : "▾"}
+                    </span>
+                    <span className="conv-group-conn">
+                      {g.connName ? "● " : ""}
+                      {g.connName}
+                    </span>
+                    {g.db && <span className="conv-group-db">▦ {g.db}</span>}
+                    <span className="conv-group-count">{g.items.length}</span>
+                  </button>
+                  {!collapsed &&
+                    g.items.map((c) => (
+                      <div
+                        key={c.id}
+                        className={"conv-item" + (c.id === convId ? " active" : "")}
+                        onClick={() => void switchConv(c.id)}
+                        title={c.title}
+                      >
+                        <div className="conv-item-main">
+                          <span className="conv-item-title">{c.title}</span>
+                          <span className="conv-item-sub">
+                            {relTime(c.updated)} · {c.msg_count} 条
+                          </span>
+                        </div>
+                        <span className="conv-item-ops">
+                          <button
+                            type="button"
+                            title="重命名"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void renameConv(c);
+                            }}
+                          >
+                            ✎
+                          </button>
+                          <button
+                            type="button"
+                            title="删除"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void deleteConv(c);
+                            }}
+                          >
+                            🗑
+                          </button>
+                        </span>
+                      </div>
+                    ))}
+                </div>
+                );
+              })}
+              {convGroups.length === 0 && (
+                <div className="dim conv-empty">无匹配会话</div>
+              )}
+            </div>
+            <button className="conv-rail-new" onClick={() => void newConv()}>
+              ＋ 新建会话
+            </button>
+          </aside>
+          <div className="chat-main">
         <div className="chat-log">
           {chat.map((m, i) =>
             m.role === "plan" || m.role === "tool" ? null :
@@ -10184,6 +10440,8 @@ export function App() {
               </button>
             )}
           </div>
+          </div>
+        </div>
         </div>
         </section>
       ) : (
@@ -12400,6 +12658,16 @@ export function App() {
         />
       )}
 
+      {tasksOpen && (
+        <AgentTasksModal
+          tasks={agentTasks}
+          conversations={convs}
+          onClose={() => setTasksOpen(false)}
+          onCancel={(id) => void cancelTurn(id)}
+          onOpen={(t, prefill) => void openTaskConv(t, prefill)}
+        />
+      )}
+
       <QuickOpenModal
         open={quickOpenOpen}
         onClose={() => setQuickOpenOpen(false)}
@@ -13187,6 +13455,16 @@ function fmtTime(ts: number): string {
 
 function roleLabel(r: string) {
   return r === "user" ? "你" : r === "assistant" ? "AI" : "工具";
+}
+
+/// 进行中任务（turn）的本地缓冲（super-agent P2 并行任务）。键 = 会话 id
+///（无会话时为 ""，与后端 conv_key 一致）。字段语义见 turnBufsRef 声明处。
+interface TurnBuf {
+  /// turn_id：chatTurn invoke 返回前事件可能先到，此时为 null。
+  turnId: string | null;
+  convId: string | null;
+  items: ChatItem[];
+  usage: TokenUsage | null;
 }
 
 /// Thousands separator for token counts — five-digit numbers are common and

@@ -246,10 +246,16 @@ export function DbMemoryModal({
   const loadMemories = async () => {
     setLoading(true);
     try {
-      if (!selectedConnId) {
+      if (selectedConnId === "__global__") {
+        // 全局记忆：conn_id 为空串的记忆行，对所有连接生效。
+        const list = await api.listAllDbMemories(200);
+        setMemories(list.filter((m) => m.conn_id === ""));
+      } else if (!selectedConnId) {
         const list = await api.listAllDbMemories(200);
         setMemories(list);
       } else {
+        // get_db_memories 的注入语义天然包含全局记忆（置顶），任何连接
+        // 视图都能看到生效中的全局规则。
         const list = await api.getDbMemories(selectedConnId, selectedDb || null);
         setMemories(list);
       }
@@ -294,7 +300,10 @@ export function DbMemoryModal({
   }, [conns]);
 
   const connOptions: SelectOption[] = useMemo(() => {
-    const list: SelectOption[] = [{ value: "", label: "全部连接", icon: "🌐" }];
+    const list: SelectOption[] = [
+      { value: "", label: "全部连接", icon: "🌐" },
+      { value: "__global__", label: "全局记忆", icon: "🌍", tag: "所有连接生效" },
+    ];
     if (tree) {
       const groups = buildGroupedConnOptions(tree, conns);
       for (const g of groups) {
@@ -332,7 +341,9 @@ export function DbMemoryModal({
   }, [availableDbs]);
 
   const newConnOptions: SelectOption[] = useMemo(() => {
-    const list: SelectOption[] = [];
+    const list: SelectOption[] = [
+      { value: "__global__", label: "全局（所有连接生效）", icon: "🌍" },
+    ];
     if (tree) {
       const groups = buildGroupedConnOptions(tree, conns);
       for (const g of groups) {
@@ -406,7 +417,13 @@ export function DbMemoryModal({
       return;
     }
     try {
-      const created = await api.addDbMemory(newConnId, newContent.trim(), newDb || null);
+      // 「全局」选项落库为空串 conn_id——注入层把它带给所有连接。
+      const connIdForSave = newConnId === "__global__" ? "" : newConnId;
+      const created = await api.addDbMemory(
+        connIdForSave,
+        newContent.trim(),
+        newConnId === "__global__" ? null : newDb || null,
+      );
       setMemories((prev) => [created, ...prev]);
       setAdding(false);
       setNewContent("");
@@ -476,7 +493,7 @@ export function DbMemoryModal({
             </div>
 
             {/* Database Filter */}
-            {selectedConnId && (
+            {selectedConnId && selectedConnId !== "__global__" && (
               <div className="mem-filter-item">
                 <span className="mem-filter-label">数据库:</span>
                 <CustomSelect
@@ -549,17 +566,19 @@ export function DbMemoryModal({
                   width="100%"
                 />
               </div>
-              <div className="mem-form-field">
-                <label className="mem-form-label">
-                  限定数据库（留空则整个连接生效）
-                </label>
-                <CustomSelect
-                  value={newDb}
-                  options={newDbOptions}
-                  onChange={(val) => setNewDb(val)}
-                  width="100%"
-                />
-              </div>
+              {newConnId !== "__global__" && (
+                <div className="mem-form-field">
+                  <label className="mem-form-label">
+                    限定数据库（留空则整个连接生效）
+                  </label>
+                  <CustomSelect
+                    value={newDb}
+                    options={newDbOptions}
+                    onChange={(val) => setNewDb(val)}
+                    width="100%"
+                  />
+                </div>
+              )}
             </div>
             <div className="mem-form-field">
               <label className="mem-form-label">
@@ -625,9 +644,14 @@ export function DbMemoryModal({
           )}
 
           {filteredMemories.map((m) => {
+            const isGlobalRow = m.conn_id === "";
             const conn = connMap.get(m.conn_id);
             const connName = conn ? conn.name : m.conn_id;
-            const scopeLabel = m.database ? `${connName} · ${m.database}` : `${connName} (整个连接通用)`;
+            const scopeLabel = isGlobalRow
+              ? "全局（所有数据库）"
+              : m.database
+                ? `${connName} · ${m.database}`
+                : `${connName} (整个连接通用)`;
             const isEditing = editingId === m.id;
 
             return (
@@ -638,8 +662,13 @@ export function DbMemoryModal({
                 {/* Card Top Meta */}
                 <div className="mem-card-header">
                   <div className="mem-card-tags">
-                    <span className={"mem-tag-scope" + (!m.database ? " global" : "")}>
-                      <span>{m.database ? "🗄" : "🌐"}</span>
+                    <span
+                      className={
+                        "mem-tag-scope" +
+                        (isGlobalRow ? " global" : !m.database ? " global" : "")
+                      }
+                    >
+                      <span>{isGlobalRow ? "🌍" : m.database ? "🗄" : "🌐"}</span>
                       <span>{scopeLabel}</span>
                     </span>
 
@@ -700,24 +729,37 @@ export function DbMemoryModal({
                     />
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                        <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>所属数据库:</span>
-                        <CustomSelect
-                          value={editDb}
-                          options={[
-                            { value: "", label: "整个连接通用", icon: "🏠" },
-                            ...Array.from(new Set([
-                              ...(m.database ? [m.database] : []),
-                              ...(m.conn_id === selectedConnId ? availableDbs : []),
-                            ])).map((d) => ({
-                              value: d,
-                              label: d,
-                              icon: "🗄",
-                            })),
-                          ]}
-                          onChange={(val) => setEditDb(val)}
-                          minWidth="160px"
-                          maxWidth="240px"
-                        />
+                        {m.conn_id !== "" && (
+                          <>
+                            <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>所属数据库:</span>
+                            <CustomSelect
+                              value={editDb}
+                              options={[
+                                { value: "", label: "整个连接通用", icon: "🏠" },
+                                ...Array.from(new Set([
+                                  ...(m.database ? [m.database] : []),
+                                  ...(m.conn_id === selectedConnId ? availableDbs : []),
+                                ])).map((d) => ({
+                                  value: d,
+                                  label: d,
+                                  icon: "🗄",
+                                })),
+                              ]}
+                              onChange={(val) => setEditDb(val)}
+                              minWidth="160px"
+                              maxWidth="240px"
+                            />
+                          </>
+                        )}
+                        {m.conn_id === "" && (
+                          <span
+                            className="mem-tag-scope global"
+                            style={{ fontSize: "11px" }}
+                          >
+                            <span>🌍</span>
+                            <span>全局规则 · 对所有连接生效</span>
+                          </span>
+                        )}
                       </div>
                       <div style={{ display: "flex", gap: "6px" }}>
                         <button

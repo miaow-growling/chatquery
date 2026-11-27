@@ -97,6 +97,62 @@ pub fn classify_step(step: &str) -> WorkerKind {
     WorkerKind::Executor
 }
 
+/// Worker 结构化收尾状态（借鉴 super-agent 的 Worker Report 纪律的精简版）。
+/// Worker 在输出末尾以 `[状态:done]` / `[状态:blocked 原因]` /
+/// `[状态:failed 原因]` 单独一行收尾；Orchestrator 合并结果时据此区分
+/// 「真的完成」与「带着缺口交回」，避免未完成步骤被无声混进综合结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerStatus {
+    Done,
+    Blocked,
+    Failed,
+}
+
+impl WorkerStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorkerStatus::Done => "done",
+            WorkerStatus::Blocked => "blocked",
+            WorkerStatus::Failed => "failed",
+        }
+    }
+}
+
+/// 从 Worker 输出中解析最后一行 `[状态:…]` 收尾行，返回
+/// `(状态+原因, 剥离状态行后的正文)`。没有合法状态行时返回 `(None, 原文)`，
+/// 此时调用方按 Done 兜底（老提示词/模型漏写不应导致结果丢失）。
+pub fn split_worker_status(result: &str) -> (Option<(WorkerStatus, &str)>, &str) {
+    let marker = "[状态:";
+    let Some(pos) = result.rfind(marker) else {
+        return (None, result);
+    };
+    let after = &result[pos + marker.len()..];
+    let Some(end) = after.find(']') else {
+        return (None, result);
+    };
+    let inner = after[..end].trim();
+    let (status, reason) = match inner.find(char::is_whitespace) {
+        Some(sp) => (inner[..sp].trim(), inner[sp..].trim()),
+        None => (inner, ""),
+    };
+    let parsed = match status.to_ascii_lowercase().as_str() {
+        "done" => Some(WorkerStatus::Done),
+        "blocked" => Some(WorkerStatus::Blocked),
+        "failed" => Some(WorkerStatus::Failed),
+        _ => None,
+    };
+    let Some(st) = parsed else {
+        return (None, result);
+    };
+    // 剥离状态行本身：去掉它及紧随其后的换行，保留正文给下游步骤与综合。
+    let line_start = result[..pos].trim_end().len();
+    let mut body = &result[..line_start];
+    if let Some(stripped) = body.strip_suffix('\n') {
+        body = stripped;
+    }
+    (Some((st, reason)), body.trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +184,34 @@ mod tests {
             classify_step("查看用户表字段结构"),
             WorkerKind::Explorer
         );
+    }
+
+    #[test]
+    fn split_worker_status_parses_all_three_states() {
+        let (s, body) = split_worker_status("订单表共 12 万行\n[状态:done]");
+        assert_eq!(s, Some((WorkerStatus::Done, "")));
+        assert_eq!(body, "订单表共 12 万行");
+
+        let (s, _) = split_worker_status("需要用户授权\n[状态:blocked 缺少写权限]");
+        assert_eq!(s, Some((WorkerStatus::Blocked, "缺少写权限")));
+
+        let (s, _) = split_worker_status("[状态:failed  连接超时]");
+        assert_eq!(s, Some((WorkerStatus::Failed, "连接超时")));
+    }
+
+    #[test]
+    fn split_worker_status_takes_last_marker_and_tolerates_absence() {
+        // 多个标记取最后一个；正文保留第一个
+        let (s, body) = split_worker_status("[状态:done]\n中间结论\n[状态:blocked 还差统计]");
+        assert_eq!(s, Some((WorkerStatus::Blocked, "还差统计")));
+        assert!(body.contains("中间结论"));
+
+        let (s, body) = split_worker_status("没有状态行的普通输出");
+        assert_eq!(s, None);
+        assert_eq!(body, "没有状态行的普通输出");
+
+        // 非法状态词不当状态行处理
+        let (s, _) = split_worker_status("[状态:maybe]");
+        assert_eq!(s, None);
     }
 }

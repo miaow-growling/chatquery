@@ -149,6 +149,17 @@ type LoadResult = {
   cache?: Record<string, Node[]>;
 };
 
+/// 将 invoke 抛出的错误归一为可读的一行文本：Tauri command 的 Err 通常
+/// 是 string，JS 层可能是 Error。压缩空白并截断，避免超长错误撑爆侧栏。
+function errText(e: unknown): string {
+  const raw =
+    typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+  const oneLine = raw.replace(/\s+/g, " ").trim();
+  const capped =
+    oneLine.length > 300 ? oneLine.slice(0, 300) + "…" : oneLine;
+  return capped || "未知错误";
+}
+
 async function loader(node: Node): Promise<LoadResult | null> {
   switch (node.kind) {
     case "conn": {
@@ -451,6 +462,8 @@ interface TreeProps {
   onRemoveRecentTable?: (connId: string, db: string, table: string) => void;
   onClearRecentTables?: () => void;
   targetFocus?: { connId: string; db: string; table?: string } | null;
+  /** targetFocus 是一次性指令：定位完成后立即回调清空，避免 cache/roots 变化时重复跳转 */
+  onTargetFocusConsumed?: () => void;
 }
 
 function findConnName(tree: TreeModel, connId: string): string {
@@ -558,7 +571,16 @@ export function Tree(props: TreeProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
     try {
       const raw = localStorage.getItem("cq_tree_expanded");
-      return raw ? JSON.parse(raw) : {};
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, boolean>;
+      // 自愈保护：历史"全部展开"等异常操作曾把数千个节点 key 写入持久化状态，
+      // 导致每次启动都全量展开直至卡死。正常手动浏览远达不到该量级，
+      // 超过阈值即视为脏状态，直接丢弃并清空存储。
+      if (Object.keys(parsed).length > 300) {
+        localStorage.removeItem("cq_tree_expanded");
+        return {};
+      }
+      return parsed;
     } catch {
       return {};
     }
@@ -679,6 +701,56 @@ export function Tree(props: TreeProps) {
   const [cache, setCache] = useState<Record<string, Node[]>>({});
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState<Record<string, boolean>>({});
+  // 加载失败的节点 → 失败原因文本。失败时不写入空缓存——空数组是 truthy，
+  // 会让后续展开永远命中"负缓存"而不重连；改用 failed 区分"未加载"与
+  // "加载失败"，手动展开/刷新即可重试，UI 上直接展示失败原因。
+  const [failed, setFailed] = useState<Record<string, string>>({});
+  // 悬停失败行时的完整错误浮层（portal 到 body，不受侧栏滚动容器裁剪）。
+  // copied 用于"复制"按钮的一过性反馈
+  const [failTip, setFailTip] = useState<{
+    title: string;
+    text: string;
+    x: number;
+    y: number;
+    copied?: boolean;
+  } | null>(null);
+
+  // 浮层是 fixed 定位，侧栏滚动时不会跟随内容 —— 滚动即关闭，避免错位遮盖
+  useEffect(() => {
+    if (!failTip) return;
+    const close = () => setFailTip(null);
+    window.addEventListener("wheel", close, { passive: true, capture: true });
+    window.addEventListener("scroll", close, { capture: true } as EventListenerOptions);
+    return () => {
+      window.removeEventListener("wheel", close);
+      window.removeEventListener("scroll", close);
+    };
+  }, [failTip]);
+
+  // 浮层与失败行之间有间隙：移出后延迟关闭，鼠标在宽限期内进入浮层则取消，
+  // 否则穿过间隙的一瞬 mouseleave 就会把浮层关掉
+  const failTipCloseTimer = useRef<number | null>(null);
+  const scheduleFailTipClose = useCallback(() => {
+    if (failTipCloseTimer.current !== null)
+      window.clearTimeout(failTipCloseTimer.current);
+    failTipCloseTimer.current = window.setTimeout(() => {
+      setFailTip(null);
+      failTipCloseTimer.current = null;
+    }, 140);
+  }, []);
+  const cancelFailTipClose = useCallback(() => {
+    if (failTipCloseTimer.current !== null) {
+      window.clearTimeout(failTipCloseTimer.current);
+      failTipCloseTimer.current = null;
+    }
+  }, []);
+  useEffect(
+    () => () => {
+      if (failTipCloseTimer.current !== null)
+        window.clearTimeout(failTipCloseTimer.current);
+    },
+    []
+  );
   // Per-folder filter text + how many children are currently revealed (windowing).
   const [folderFilter, setFolderFilter] = useState<Record<string, string>>({});
   const [folderShown, setFolderShown] = useState<Record<string, number>>({});
@@ -937,9 +1009,18 @@ export function Tree(props: TreeProps) {
       } else {
         setCache((c) => ({ ...c, [node.key]: [] }));
       }
+      // 成功：清除本节点（及 db 预缓存的文件夹节点）的失败标记
+      const clearedKeys = res?.cache ? [node.key, ...Object.keys(res.cache)] : [node.key];
+      setFailed((f) => {
+        if (!clearedKeys.some((k) => f[k])) return f;
+        const next = { ...f };
+        clearedKeys.forEach((k) => delete next[k]);
+        return next;
+      });
     } catch (e) {
       console.error("tree load failed", node.key, e);
-      setCache((c) => ({ ...c, [node.key]: [] }));
+      // 失败不落缓存，仅记原因：折叠后再展开、或右键刷新时会重新连接
+      setFailed((f) => ({ ...f, [node.key]: errText(e) }));
     } finally {
       setLoading((l) => ({ ...l, [node.key]: false }));
     }
@@ -964,7 +1045,8 @@ export function Tree(props: TreeProps) {
       } else if (isLazy(node)) {
         const cached = cache[node.key];
         if (cached === undefined) {
-          if (!loading[node.key]) {
+          // failed 节点不自动重载（避免断网时无限重试），等手动展开/刷新触发
+          if (!loading[node.key] && !failed[node.key]) {
             nodesToLoad.push(node);
           }
         } else {
@@ -982,7 +1064,7 @@ export function Tree(props: TreeProps) {
     for (const node of nodesToLoad) {
       void load(node);
     }
-  }, [roots, expanded, cache, loading, load, searchQuery]);
+  }, [roots, expanded, cache, loading, failed, load, searchQuery]);
 
   // 全局树搜索：搜索当前树上已加载节点 + 跨连接穿透检索结果（自然整合进菜单树）
   const { filteredRoots, searchExpandedKeys, searchMatchCount, filteredCache, parentMap } = useMemo(() => {
@@ -1113,12 +1195,13 @@ export function Tree(props: TreeProps) {
       } else {
         const willExpand = !expanded[node.key];
         setExpanded((e) => ({ ...e, [node.key]: willExpand }));
-        if (willExpand && isLazy(node) && !cache[node.key] && !loading[node.key]) {
+        // 无缓存、或上次加载失败（负缓存已移除）时，手动展开都会重新连接
+        if (willExpand && isLazy(node) && (!cache[node.key] || failed[node.key]) && !loading[node.key]) {
           void load(node);
         }
       }
     },
-    [searchQuery, searchToggled, searchExpandedKeys, expanded, cache, loading, load]
+    [searchQuery, searchToggled, searchExpandedKeys, expanded, cache, failed, loading, load]
   );
 
   // 顶部全部折叠：普通模式清空 expanded，搜索模式一键收拢所有匹配节点
@@ -1138,30 +1221,6 @@ export function Tree(props: TreeProps) {
       } catch {}
     }
   }, [searchQuery, searchExpandedKeys]);
-
-  // 顶部全部展开：搜索模式下一键展开所有匹配项
-  const expandAll = useCallback(() => {
-    if (searchQuery.trim().length > 0) {
-      const allOpen: Record<string, boolean> = {};
-      if (searchExpandedKeys) {
-        searchExpandedKeys.forEach((k) => {
-          allOpen[k] = true;
-        });
-      }
-      setSearchToggled(allOpen);
-    } else {
-      const next: Record<string, boolean> = {};
-      const recurse = (nodes: Node[]) => {
-        nodes.forEach((n) => {
-          next[n.key] = true;
-          if ("children" in n && n.children) recurse(n.children);
-          if (cache[n.key]) recurse(cache[n.key]);
-        });
-      };
-      recurse(roots);
-      setExpanded(next);
-    }
-  }, [searchQuery, searchExpandedKeys, roots, cache]);
 
   const [revealKey, setRevealKey] = useState<string | null>(null);
 
@@ -1314,15 +1373,23 @@ export function Tree(props: TreeProps) {
     [parentMap, focusAndRevealBranch]
   );
 
+  // targetFocus 是一次性定位指令：只在实际值变化时执行一次，并立即通知父组件清空。
+  // 否则 focusAndRevealBranch 依赖 cache/roots，任何节点异步加载都会重建回调并重放
+  // 过期的 targetFocus，把用户强行拉回旧连接（点开其他连接就"跳回来"的根因）。
+  const consumedFocusRef = useRef<string | null>(null);
   useEffect(() => {
-    if (props.targetFocus) {
-      focusAndRevealBranch(
-        props.targetFocus.connId,
-        props.targetFocus.db,
-        props.targetFocus.table
-      );
+    const tf = props.targetFocus;
+    if (!tf) {
+      // 已清空：重置消费记录，使下次相同目标的定位指令仍可再次执行
+      consumedFocusRef.current = null;
+      return;
     }
-  }, [props.targetFocus, focusAndRevealBranch]);
+    const sig = `${tf.connId}\u0000${tf.db}\u0000${tf.table ?? ""}`;
+    if (consumedFocusRef.current === sig) return;
+    consumedFocusRef.current = sig;
+    focusAndRevealBranch(tf.connId, tf.db, tf.table);
+    props.onTargetFocusConsumed?.();
+  }, [props.targetFocus, focusAndRevealBranch, props.onTargetFocusConsumed]);
 
   // --- right-click context menu -------------------------------------------
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -1336,6 +1403,12 @@ export function Tree(props: TreeProps) {
     (node: Node) => {
       setCache((c) => {
         const next = { ...c };
+        delete next[node.key];
+        return next;
+      });
+      setFailed((f) => {
+        if (!f[node.key]) return f;
+        const next = { ...f };
         delete next[node.key];
         return next;
       });
@@ -1370,6 +1443,8 @@ export function Tree(props: TreeProps) {
             label: "⚡ 自动化脚本与续期...",
             onClick: () => props.onManageScripts?.(id),
           },
+          { type: "sep" },
+          { type: "item", label: "刷新", onClick: () => refreshNode(node) },
           { type: "sep" },
           { type: "item", label: "删除连接", danger: true, onClick: () => props.onDeleteConn(id) },
         ];
@@ -1699,6 +1774,34 @@ export function Tree(props: TreeProps) {
                 );
               })()
             ) : null
+          ) : failed[node.key] && !loading[node.key] ? (
+            <div
+              className="tree-empty-child tree-failed-child"
+              style={{ paddingLeft: `${(depth + 1) * 10 + 24}px` }}
+              onMouseEnter={(e) => {
+                cancelFailTipClose();
+                const r = e.currentTarget.getBoundingClientRect();
+                setFailTip({
+                  title: nodeLabel(node),
+                  text: failed[node.key]!,
+                  x: r.left,
+                  y: r.bottom + 4,
+                });
+              }}
+              onMouseLeave={scheduleFailTipClose}
+            >
+              <span className="tree-failed-msg">加载失败：{failed[node.key]}</span>
+              <span
+                className="tree-retry"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setFailTip(null);
+                  refreshNode(node);
+                }}
+              >
+                重试
+              </span>
+            </div>
           ) : node.kind === "folder" ? (
             <ListView
               kids={kids}
@@ -1889,14 +1992,6 @@ export function Tree(props: TreeProps) {
             title="全部折叠 (Collapse All)"
           >
             ⊟
-          </button>
-          <button
-            type="button"
-            className="tree-btn-icon"
-            onClick={expandAll}
-            title="全部展开 (Expand All)"
-          >
-            ⊞
           </button>
         </div>
       </div>
@@ -2094,6 +2189,47 @@ export function Tree(props: TreeProps) {
           onClose={() => setMenu(null)}
         />
       )}
+
+      {/* 悬停失败行 → 完整错误详情浮层：行内文案有省略号截断，这里展示全量。
+          浮层可交互（选中复制），鼠标移入浮层本体不会触发关闭 */}
+      {failTip &&
+        createPortal(
+          <div
+            className="tree-fail-tip"
+            style={{
+              left: Math.max(8, Math.min(failTip.x, window.innerWidth - 416)),
+              top: Math.max(
+                8,
+                Math.min(failTip.y, window.innerHeight - 160)
+              ),
+            }}
+            onMouseEnter={cancelFailTipClose}
+            onMouseLeave={scheduleFailTipClose}
+          >
+            <div className="tree-fail-tip-head">
+              <span className="tree-fail-tip-flag">⚠</span>
+              <span className="tree-fail-tip-title">
+                {failTip.title} · 加载失败
+              </span>
+              <button
+                type="button"
+                className="tree-fail-tip-copy"
+                onClick={() => {
+                  copy(failTip.text);
+                  setFailTip({ ...failTip, copied: true });
+                  window.setTimeout(
+                    () => setFailTip((t) => (t ? { ...t, copied: false } : t)),
+                    1200
+                  );
+                }}
+              >
+                {failTip.copied ? "已复制 ✓" : "复制"}
+              </button>
+            </div>
+            <div className="tree-fail-tip-body">{failTip.text}</div>
+          </div>,
+          document.body
+        )}
 
       {showImportModal &&
         createPortal(

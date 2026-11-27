@@ -16,7 +16,7 @@ use chatquery::model::{
     StoredChatMessage,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::time::timeout;
@@ -817,18 +817,37 @@ pub fn list_conversations(
         .map_err(|e| e.to_string())
 }
 
-/// Create a conversation bound to `conn_id` (None = generic) and return its id.
+/// Create a conversation bound to `(conn_id, db)`（数据库主工作区分组键，
+/// None = 未绑定）and return its id.
 #[tauri::command]
 pub fn create_conversation(
     state: State<AppState>,
     conn_id: Option<String>,
+    db: Option<String>,
     title: Option<String>,
 ) -> Result<String, String> {
     state
         .store
         .lock()
         .unwrap()
-        .create_conversation(conn_id.as_deref(), title.as_deref())
+        .create_conversation(conn_id.as_deref(), db.as_deref(), title.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// 会话绑定跟随更新（数据库主工作区）：用户在会话里切换连接/库后，把
+/// 会话迁移到新的 (conn_id, db) 分组。
+#[tauri::command]
+pub fn update_conversation_db(
+    state: State<AppState>,
+    id: String,
+    conn_id: Option<String>,
+    db: Option<String>,
+) -> Result<bool, String> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .update_conversation_binding(id.as_str(), conn_id.as_deref(), db.as_deref())
         .map_err(|e| e.to_string())
 }
 
@@ -1847,13 +1866,130 @@ fn next_turn_id() -> String {
     format!("t{}-{}", ms, n)
 }
 
-/// Serializes turns on the desktop path. The frontend also guards double-sends
-/// with a synchronous ref, but the backend stays idempotent even if a race
-/// (double-click before the re-render, a future caller) fires two `chat_turn`s
-/// — two concurrent turns would stream every token twice ("你好你好…"). Set at
-/// the top of `chat_turn`, cleared once the event bridge has drained the
-/// turn's channel (i.e. the turn is truly over). 2026-08-12.
-static TURN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// 当前 Unix 毫秒（任务实体时间戳用）。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 并行任务上限（super-agent WorkerSlots 桌面版）。同一会话内仍然一次
+/// 一个任务（`AppState.conv_turns`），跨会话并行，全局最多这么多——
+/// 既是 API 限速保护，也保证任务面板不会被刷屏。
+const MAX_PARALLEL_TURNS: usize = 3;
+
+/// Chat 事件统一信封（super-agent P2）：每个 chat-* 事件都带 turn_id 与
+/// conv_id，前端据此路由——当前打开的会话流式渲染，后台会话只更新任务
+/// 状态，不再出现「切走会话后 token 串流进新视图」的老问题。
+#[derive(Serialize, Clone)]
+pub struct TurnEventPayload<T> {
+    pub turn_id: String,
+    pub conv_id: Option<String>,
+    pub data: T,
+}
+
+/// `chat-done` 的终态载荷：任务结束原因由事件桥统一判定后随事件下发，
+/// 前端不再需要自行猜测。
+#[derive(Serialize, Clone)]
+pub struct TurnEndPayload {
+    pub turn_id: String,
+    pub conv_id: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+/// `agent_tasks` 行的前端 DTO（任务面板）。
+#[derive(Serialize, Clone)]
+pub struct AgentTaskDto {
+    pub id: String,
+    pub conv_id: Option<String>,
+    pub title: String,
+    pub user_query: String,
+    pub status: String,
+    pub result: String,
+    pub error: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+    pub finished: Option<i64>,
+}
+
+impl From<&chatquery::store::AgentTask> for AgentTaskDto {
+    fn from(t: &chatquery::store::AgentTask) -> Self {
+        AgentTaskDto {
+            id: t.id.clone(),
+            conv_id: t.conv_id.clone(),
+            title: t.title.clone(),
+            user_query: t.user_query.clone(),
+            status: t.status.clone(),
+            result: t.result.clone(),
+            error: t.error.clone(),
+            created: t.created,
+            updated: t.updated,
+            finished: t.finished,
+        }
+    }
+}
+
+/// 从本轮 history 取最后一条用户消息：全文（任务重跑回填用）+ 120 字预览
+/// （任务列表标题）。
+fn last_user_text(messages: &[ChatMessage]) -> (String, String) {
+    use chatquery::model::ChatRole;
+    let full = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == ChatRole::User)
+        .map(|m| m.content.trim().to_string())
+        .unwrap_or_default();
+    let title = if full.chars().count() > 120 {
+        let s: String = full.chars().take(120).collect();
+        format!("{}...", s)
+    } else {
+        full.clone()
+    };
+    (full, title)
+}
+
+/// 更新任务状态并广播 task-update（读取最新行保证事件与库一致）。
+fn set_task_status(app: &AppHandle, task_id: &str, status: &str) {
+    let updated = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .storage()
+            .update_agent_task_status(task_id, status)
+            .unwrap_or(false)
+    };
+    if updated {
+        emit_task_update(app, task_id);
+    }
+}
+
+/// 任务终态收口并广播。
+fn finish_task(app: &AppHandle, task_id: &str, status: &str, result: &str, error: Option<&str>) {
+    let updated = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .storage()
+            .finish_agent_task(task_id, status, result, error)
+            .unwrap_or(false)
+    };
+    if updated {
+        emit_task_update(app, task_id);
+    }
+}
+
+fn emit_task_update(app: &AppHandle, task_id: &str) {
+    let task = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.storage().get_agent_task(task_id).ok().flatten()
+    };
+    if let Some(t) = task {
+        let _ = app.emit("task-update", AgentTaskDto::from(&t));
+    }
+}
 
 /// Run one LLM turn. The model streams tokens (and emits tool notices) which
 /// we forward to the frontend as Tauri events — mirroring the old TUI's
@@ -1885,12 +2021,32 @@ pub async fn chat_turn(
     conv_refs: Option<Vec<ConversationRef>>,
     assistant_id: Option<String>,
 ) -> Result<String, String> {
-    // One turn at a time: a second `chat_turn` while one is streaming would
-    // double every token on the wire. The flag is reset by the event bridge
-    // once the turn's channel drains (see below). 2026-08-12.
-    if TURN_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        return Err("上一条对话还在进行中，请先等它结束或点「停止」。".to_string());
+    // 并行任务模型（super-agent P2）：同会话一次一个任务、跨会话并行、
+    // 全局上限 MAX_PARALLEL_TURNS。会话互斥记录在 AppState.conv_turns，
+    // 由本 turn 的事件桥在通道排空后释放；全局槽位是信号量 permit，
+    // 随 runner 任务存活。turn_id 在此提前生成，使互斥表能直接引用它。
+    let turn_id = next_turn_id();
+    let conv_key = conv_id.clone().unwrap_or_default();
+    {
+        let mut conv_turns = state.conv_turns.lock().unwrap();
+        if let Some(running) = conv_turns.get(&conv_key) {
+            return Err(format!(
+                "该会话已有任务进行中（{}），请等它结束、点「停止」，或切换到其他会话继续提问。",
+                running
+            ));
+        }
+        conv_turns.insert(conv_key.clone(), turn_id.clone());
     }
+    let turn_permit = match state.turn_slots.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            state.conv_turns.lock().unwrap().remove(&conv_key);
+            return Err(format!(
+                "并行任务已达上限（{}），请等某个任务完成或手动取消后再试。",
+                MAX_PARALLEL_TURNS
+            ));
+        }
+    };
 
     // 助手解析与数据库继承降级：
     // 1. 若指定了数据助手，加载其设定与知识库
@@ -1932,7 +2088,8 @@ pub async fn chat_turn(
     };
 
     if effective_conn_id.trim().is_empty() {
-        TURN_IN_FLIGHT.store(false, Ordering::SeqCst);
+        state.conv_turns.lock().unwrap().remove(&conv_key);
+        drop(turn_permit);
         return Err("当前数据助手未关联数据库，且当前会话尚未选择数据库。请在会话中选择数据库或在助手设置中关联数据库。".to_string());
     }
 
@@ -1964,7 +2121,8 @@ pub async fn chat_turn(
         }
     };
     // P0 会话持久化上下文：前端用它调 append_chat_messages；此处无需使用。
-    let _conv_id = conv_id;
+    // clone 一份给 runner，任务实体与事件信封还要用 conv_id。
+    let _conv_id = conv_id.clone();
     let conns: Vec<ConnectionConfig> = state.store.lock().unwrap().list().to_vec();
     let llm = state.llm.lock().unwrap().clone();
     let mcp = state.mcp.clone();
@@ -2034,7 +2192,6 @@ pub async fn chat_turn(
         }
     });
 
-    let turn_id = next_turn_id();
     let ctl = TurnControl::new(turn_id.clone());
     state
         .turns
@@ -2042,13 +2199,37 @@ pub async fn chat_turn(
         .unwrap()
         .insert(turn_id.clone(), ctl.clone());
 
+    // 任务实体落库（super-agent Ticket 化）：每个 turn 都是可查询、可恢复
+    // 的持久任务，任务面板据此只把「需要人的」状态摆到用户面前。
+    let (user_full, user_title) = last_user_text(&messages);
+    let task = chatquery::store::AgentTask {
+        id: turn_id.clone(),
+        conv_id: conv_id.clone(),
+        title: user_title,
+        user_query: user_full,
+        status: "working".to_string(),
+        result: String::new(),
+        error: None,
+        created: now_ms() / 1000,
+        updated: now_ms() / 1000,
+        finished: None,
+    };
+    {
+        let store = state.store.lock().unwrap();
+        let _ = store.storage().add_agent_task(&task);
+    }
+    let _ = app.emit("task-update", AgentTaskDto::from(&task));
+
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BackendMsg>();
 
     // Drive the LLM turn. Terminal errors and completion both travel through
     // `tx` (not a direct emit) so they stay ordered behind the tokens already
     // queued in the channel — otherwise `chat-done` can overtake the tail of
     // the stream and the UI commits a truncated message.
+    let runner_ctl = ctl.clone();
     tauri::async_runtime::spawn(async move {
+        // 持有全局并行槽位直到 turn 结束（runner 结束即释放）。
+        let _turn_slot = turn_permit;
         let r = chatquery::llm::session::run_turn(
             &llm,
             conns,
@@ -2060,7 +2241,7 @@ pub async fn chat_turn(
             &effective_conn_id,
             effective_db.as_deref(),
             &tx,
-            ctl.clone(),
+            runner_ctl.clone(),
             kb_loader,
             mem_loader,
             mem_saver,
@@ -2074,47 +2255,102 @@ pub async fn chat_turn(
         }
         let _ = tx.send(BackendMsg::ChatDone);
         // Release any confirmation still waiting on a UI that never answered.
-        ctl.cancel();
+        runner_ctl.cancel();
     });
 
-    // Bridge backend messages -> frontend events.
+    // Bridge backend messages -> frontend events. 每个事件都包上
+    // turn_id/conv_id 信封供前端路由；同时维护任务实体的状态转换：
+    // ChatConfirm → awaiting_confirm，ChatDone → done/failed/cancelled 终态。
     let bridge_turn_id = turn_id.clone();
+    let bridge_conv_id = conv_id.clone();
+    let bridge_conv_key = conv_key;
+    let bridge_ctl = ctl.clone();
     tauri::async_runtime::spawn(async move {
+        let mut tokens = String::new();
+        let mut last_error: Option<String> = None;
+        // 事件信封构造：闭包无法对参数类型泛化，用嵌套 fn。
+        fn envelope<T>(turn_id: &str, conv_id: &Option<String>, data: T) -> TurnEventPayload<T> {
+            TurnEventPayload {
+                turn_id: turn_id.to_string(),
+                conv_id: conv_id.clone(),
+                data,
+            }
+        }
         while let Some(msg) = rx.recv().await {
             match msg {
                 BackendMsg::ChatToken(s) => {
-                    let _ = app.emit("chat-token", s);
+                    tokens.push_str(&s);
+                    let _ = app.emit(
+                        "chat-token",
+                        envelope(&bridge_turn_id, &bridge_conv_id, s),
+                    );
                 }
                 BackendMsg::ChatTool(s) => {
-                    let _ = app.emit("chat-tool", s);
+                    let _ = app.emit("chat-tool", envelope(&bridge_turn_id, &bridge_conv_id, s));
                 }
                 BackendMsg::ChatPlan(steps) => {
-                    let _ = app.emit("chat-plan", steps);
+                    let _ = app.emit(
+                        "chat-plan",
+                        envelope(&bridge_turn_id, &bridge_conv_id, steps),
+                    );
                 }
                 BackendMsg::ChatConfirm(req) => {
-                    let _ = app.emit("chat-confirm", req);
+                    set_task_status(&app, &bridge_turn_id, "awaiting_confirm");
+                    let _ = app.emit(
+                        "chat-confirm",
+                        envelope(&bridge_turn_id, &bridge_conv_id, req),
+                    );
                 }
                 BackendMsg::ChatUsage(u) => {
-                    let _ = app.emit("chat-usage", u);
+                    let _ = app.emit("chat-usage", envelope(&bridge_turn_id, &bridge_conv_id, u));
                 }
                 BackendMsg::ChatDone => {
-                    let _ = app.emit("chat-done", ());
+                    // 终态判定集中在事件桥：见到 Error → failed；用户/超时
+                    // 取消（ctl 标记）→ cancelled；否则 done。
+                    let status = if last_error.is_some() {
+                        "failed"
+                    } else if bridge_ctl.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "done"
+                    };
+                    finish_task(
+                        &app,
+                        &bridge_turn_id,
+                        status,
+                        &tokens,
+                        last_error.as_deref(),
+                    );
+                    let _ = app.emit(
+                        "chat-done",
+                        TurnEndPayload {
+                            turn_id: bridge_turn_id.clone(),
+                            conv_id: bridge_conv_id.clone(),
+                            status: status.to_string(),
+                            error: last_error.clone(),
+                        },
+                    );
                 }
                 BackendMsg::Error(s) => {
-                    let _ = app.emit("chat-error", s);
+                    last_error = Some(s.clone());
+                    let _ = app.emit("chat-error", envelope(&bridge_turn_id, &bridge_conv_id, s));
                 }
                 _ => {}
             }
         }
         // Channel closed => the turn is over. Drop its control handle so the
-        // registry doesn't grow across a long session, and free the serial
-        // turn lock for the next request.
-        app.state::<AppState>()
-            .turns
-            .lock()
-            .unwrap()
-            .remove(&bridge_turn_id);
-        TURN_IN_FLIGHT.store(false, Ordering::SeqCst);
+        // registry doesn't grow across a long session, and free the
+        // conversation slot —按值匹配，避免误删接棒的新任务。
+        let state = app.state::<AppState>();
+        state.turns.lock().unwrap().remove(&bridge_turn_id);
+        let mut conv_turns = state.conv_turns.lock().unwrap();
+        if conv_turns
+            .get(&bridge_conv_key)
+            .map(|t| t == &bridge_turn_id)
+            .unwrap_or(false)
+        {
+            conv_turns.remove(&bridge_conv_key);
+        }
     });
 
     Ok(turn_id)
@@ -2146,11 +2382,36 @@ pub fn cancel_turn(state: State<AppState>, turn_id: String) {
 /// Answer a pending write confirmation raised by the guardrail. `approved`
 /// true runs the statement, false feeds a refusal back to the model.
 #[tauri::command]
-pub fn resolve_confirm(state: State<AppState>, turn_id: String, id: String, approved: bool) {
+pub fn resolve_confirm(
+    app: AppHandle,
+    state: State<AppState>,
+    turn_id: String,
+    id: String,
+    approved: bool,
+) {
     let ctl = state.turns.lock().unwrap().get(&turn_id).cloned();
     if let Some(c) = ctl {
-        c.resolve(&id, approved);
+        if c.resolve(&id, approved) {
+            // 确认已答复：任务从 awaiting_confirm 回到 working，任务面板
+            // 不再显示「等待确认」。
+            set_task_status(&app, &turn_id, "working");
+        }
     }
+}
+
+/// 任务面板数据源：最近任务列表（最近更新在前），含进行中、待确认、
+/// 终态与中断任务。前端据此渲染「只展示需要人处理的」清单。
+#[tauri::command]
+pub fn list_agent_tasks(
+    state: State<AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<AgentTaskDto>, String> {
+    let store = state.store.lock().unwrap();
+    store
+        .storage()
+        .list_agent_tasks(limit.unwrap_or(100))
+        .map(|v| v.iter().map(AgentTaskDto::from).collect())
+        .map_err(|e| e.to_string())
 }
 
 // --- DB-associated Memories & User Corrections IPC ---

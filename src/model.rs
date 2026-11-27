@@ -156,12 +156,16 @@ impl ChatMessage {
 
 /// 会话列表条目（docs/chat-conversation-design.md §3.2）。`conn_name` 是
 /// join 连接名，仅供 UI 展示标签；`last_preview` 为最后一条消息前 60 字。
+/// `db` 是会话绑定的数据库（数据库主工作区分组键）：创建时随连接一起
+/// 记录，用户在会话里换库后由 `update_conversation_db` 跟随更新。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub id: String,
     pub title: String,
     pub conn_id: Option<String>,
     pub conn_name: Option<String>,
+    #[serde(default)]
+    pub db: Option<String>,
     pub created: i64,
     pub updated: i64,
     pub pinned: bool,

@@ -53,6 +53,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // super-agent P3 崩溃恢复：上次退出时仍在跑的任务标记为 interrupted
+    //（诚实暴露中断，由用户在任务面板决定是否重跑），而不是假装还在进行。
+    if let Ok(n) = store.storage().mark_interrupted_agent_tasks() {
+        if n > 0 {
+            eprintln!("已标记 {} 个上次未完成的 Agent 任务为中断状态", n);
+        }
+    }
     let llm = LlmConfig::load();
     let mcp_cfgs = load_mcp_servers();
     let mcp = if mcp_cfgs.is_empty() {
@@ -163,6 +170,8 @@ fn main() {
             llm: Mutex::new(llm),
             mcp,
             turns: Mutex::new(HashMap::new()),
+            conv_turns: Mutex::new(HashMap::new()),
+            turn_slots: Arc::new(tokio::sync::Semaphore::new(3)),
         })
         .invoke_handler(tauri::generate_handler![
             list_tree,
@@ -188,6 +197,7 @@ fn main() {
             inline_generate_sql,
             cancel_turn,
             resolve_confirm,
+            list_agent_tasks,
             get_db_memories,
             delete_db_memory,
             add_db_memory,
@@ -234,8 +244,9 @@ fn main() {
 	            save_data_assistant,
 	            delete_data_assistant,
 	            list_audit_logs,
-	            list_conversations,
-	            create_conversation,
+            list_conversations,
+            create_conversation,
+            update_conversation_db,
 	            rename_conversation,
 	            delete_conversation,
 	            get_conversation,
