@@ -10325,7 +10325,7 @@ export function App() {
                 className="composer-model"
                 aria-haspopup="menu"
                 aria-expanded={modelOpen}
-                title="选择模型"
+                title={currentModelLabel()}
                 onClick={() => setModelOpen((v) => !v)}
               >
                 <span className="composer-model-name">{currentModelLabel()}</span>
@@ -10350,7 +10350,7 @@ export function App() {
                             role="menuitem"
                             onClick={() => setModelOpen(false)}
                           >
-                            <span className="composer-model-item-name">{p.name}</span>
+                            <span className="composer-model-item-name" title={p.name}>{p.name}</span>
                             <span className="composer-model-item-vendor">该供应商还没有 model，去设置添加</span>
                           </li>,
                         ]
@@ -10382,7 +10382,7 @@ export function App() {
                                 }
                               }}
                             >
-                              <span className="composer-model-item-name">{m.name}</span>
+                              <span className="composer-model-item-name" title={m.name}>{m.name}</span>
                               <span className="composer-model-item-vendor">{p.name} · {p.api_format}</span>
                             </li>
                           );
