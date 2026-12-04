@@ -56,6 +56,7 @@ import type {
   StatusInfo,
   StoredChatMessage,
   TableStructure,
+  TableStats,
   TokenUsage,
   TreeModel,
   VendorPreset,
@@ -1767,6 +1768,14 @@ interface QueryTab {
   filterRowOpen?: boolean;
   /// Whether this tab is currently loading query/table data asynchronously.
   loading?: boolean;
+  /// Whether an ad-hoc execution / paging / EXPLAIN is in flight for THIS tab.
+  /// Kept per-tab (instead of one global flag) so a slow query in one tab can
+  /// never mask results or the loading state of the other tabs.
+  running?: boolean;
+  /// performance.now() when the current execution/table load started. Drives
+  /// the live elapsed label and survives tab switches (remounts the ticker
+  /// without restarting the clock).
+  busyStartedAt?: number;
   /// Last execution stats/banner for this specific tab.
   runInfo?: { kind: "ok" | "err" | "warn" | "info"; text: string } | null;
 }
@@ -1808,6 +1817,50 @@ const errOut = (msg: string): QueryOutput => ({
   note: msg,
   truncated: false,
 });
+
+/// Formats an in-flight elapsed time. Sub-10s keeps one decimal so fast
+/// queries don't look frozen at "0s"; longer runs switch to whole seconds,
+/// then minutes.
+function fmtElapsed(ms: number): string {
+  const s = ms / 1000;
+  if (s < 10) return `${s.toFixed(1)}s`;
+  const total = Math.floor(s);
+  if (total < 60) return `${total}s`;
+  return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+/// Self-contained ticker for "执行中… 3.2s". Only mounted while a query is
+/// in flight, so its 100ms interval re-renders just this label instead of
+/// the whole App tree. `startedAt` anchors the clock to the execution's real
+/// start, so switching tabs away and back doesn't reset the elapsed time.
+function ElapsedTimer({ prefix = "", startedAt }: { prefix?: string; startedAt?: number }) {
+  const [ms, setMs] = useState(() =>
+    startedAt != null ? Math.max(0, performance.now() - startedAt) : 0
+  );
+  useEffect(() => {
+    const t0 = startedAt ?? performance.now();
+    const tick = () => setMs(Math.max(0, performance.now() - t0));
+    tick();
+    const id = window.setInterval(tick, 100);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+  return <span className="run-elapsed">{prefix}{fmtElapsed(ms)}</span>;
+}
+
+/// Human-readable byte size for the table-volume tab ("12.4 MB").
+function fmtBytes(n: number | null | undefined): string {
+  if (n == null) return "—";
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB", "PB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  const digits = v >= 100 ? 0 : v >= 10 ? 1 : 2;
+  return `${v.toFixed(digits)} ${units[i]}`;
+}
 
 export function App() {
   const [tree, setTree] = useState<TreeModel>({ environments: [] });
@@ -2204,6 +2257,16 @@ export function App() {
   // DDL) instead of the data grid. Cleared on tab switch, new query, browse.
   const [structureView, setStructureView] =
     useState<{ connId: string; db: string; table: string; data: TableStructure } | null>(null);
+  // 数据体量 tab: exact COUNT(*) result (only on explicit click — full scan on
+  // big tables) and a refresh flag. `key` pins the count to one (conn, db,
+  // table) so switching tables never shows a stale number.
+  const [exactRowCount, setExactRowCount] = useState<{
+    key: string;
+    loading: boolean;
+    value: number | null;
+    error: string | null;
+  } | null>(null);
+  const [structRefreshing, setStructRefreshing] = useState(false);
 
   // --- Table relationship view (ER simplified, ADR-021) -------------------
   // When set, the result panel shows a list of foreign-key relationships for
@@ -2222,7 +2285,7 @@ export function App() {
   const [resultTab, setResultTab] =
     useState<"data" | "structure" | "relation" | "explain">("data");
   const [structSubTab, setStructSubTab] =
-    useState<"columns" | "indexes" | "ddl">("columns");
+    useState<"columns" | "indexes" | "volume" | "ddl">("columns");
   // EXPLAIN execution-plan visualisation (#6), populated by `explainQuery`.
   const [explainView, setExplainView] = useState<ExplainVisual | null>(null);
 
@@ -2251,7 +2314,10 @@ export function App() {
   const [exportOpen, setExportOpen] = useState(false);
   // Multi-result-set: when the user runs multiple statements (separated by ;),
   // each result set is stored here and shown as a sub-tab (③ enhancement).
+  // `multiResultsTabId` pins the sub-tabs to the tab that produced them, so a
+  // background batch in tab A never renders inside tab B.
   const [multiResults, setMultiResults] = useState<QueryOutput[] | null>(null);
+  const [multiResultsTabId, setMultiResultsTabId] = useState<string | null>(null);
   const [multiResultIdx, setMultiResultIdx] = useState(0);
 
   // --- DBX-inspired enhancements ------------------------------------------
@@ -2292,7 +2358,6 @@ export function App() {
       prev.map((t) => (t.id === curId ? { ...t, runInfo: info } : t))
     );
   }, []);
-  const [running, setRunning] = useState(false);
 
   // --- Collapsible AI panel + theme (Phase 18) ----------------------------
   const [chatOpen, setChatOpen] = useState<boolean>(() => {
@@ -2303,6 +2368,13 @@ export function App() {
     const v = localStorage.getItem("cq_chat_width");
     const n = v ? parseInt(v, 10) : NaN;
     return Number.isFinite(n) && n >= 220 && n <= 600 ? n : 360;
+  });
+  // Left sidebar width (px). Defaults to the CSS token value (248) until the
+  // user drags the splitter; persisted so the layout survives restarts.
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const v = localStorage.getItem("cq_sidebar_width");
+    const n = v ? parseInt(v, 10) : NaN;
+    return Number.isFinite(n) && n >= 200 && n <= 480 ? n : 248;
   });
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     const v = localStorage.getItem("cq_theme");
@@ -2461,6 +2533,54 @@ export function App() {
       localStorage.setItem("cq_chat_width", String(chatWidth));
     }
   }, [chatWidth]);
+
+  // --- Resizable sidebar (same rAF + CSS-variable pattern as the chat) -----
+  const isResizingSidebar = useRef(false);
+  const startSidebarX = useRef(0);
+  const startSidebarW = useRef(248);
+  const sidebarRafId = useRef<number | null>(null);
+  const latestSidebarW = useRef(248);
+  const onSidebarResizeMove = useCallback((e: MouseEvent) => {
+    if (!isResizingSidebar.current) return;
+    const delta = e.clientX - startSidebarX.current;
+    const next = Math.min(480, Math.max(200, startSidebarW.current + delta));
+    latestSidebarW.current = next;
+    if (sidebarRafId.current === null) {
+      sidebarRafId.current = requestAnimationFrame(() => {
+        if (appContainerRef.current) {
+          appContainerRef.current.style.setProperty("--sidebar-w", `${latestSidebarW.current}px`);
+        }
+        sidebarRafId.current = null;
+      });
+    }
+  }, []);
+  const stopSidebarResize = useCallback(() => {
+    if (isResizingSidebar.current) {
+      isResizingSidebar.current = false;
+      if (sidebarRafId.current !== null) cancelAnimationFrame(sidebarRafId.current);
+      document.body.classList.remove("dragging-h");
+      document.removeEventListener("mousemove", onSidebarResizeMove);
+      document.removeEventListener("mouseup", stopSidebarResize);
+      setSidebarWidth(latestSidebarW.current);
+    }
+  }, [onSidebarResizeMove]);
+  const startSidebarResize = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    isResizingSidebar.current = true;
+    startSidebarX.current = e.clientX;
+    startSidebarW.current = sidebarWidth;
+    latestSidebarW.current = sidebarWidth;
+    document.body.classList.add("dragging-h");
+    document.addEventListener("mousemove", onSidebarResizeMove);
+    document.addEventListener("mouseup", stopSidebarResize);
+  }, [sidebarWidth, onSidebarResizeMove, stopSidebarResize]);
+
+  // Persist sidebar width when the drag ends.
+  useEffect(() => {
+    if (!isResizingSidebar.current) {
+      localStorage.setItem("cq_sidebar_width", String(sidebarWidth));
+    }
+  }, [sidebarWidth]);
 
   // --- Editor vertical height splitter (高性能 rAF + CSS Variable 零延迟拖拽) ----------
   const [editorPercent, setEditorPercent] = useState<number>(() => {
@@ -3160,6 +3280,11 @@ export function App() {
   activeRef.current = active;
   const result = active?.result ?? null;
   const browseCtx = active?.browseCtx ?? null;
+  // Derived active-tab view of the in-flight flag. Per-tab executions mean a
+  // stuck query only blocks its own tab — switching tabs shows the other tab's
+  // real state (loading spinner or results), and the elapsed timer is tied to
+  // the execution that tab actually started.
+  const running = !!active?.running;
 
   // Only a browse result over a table with a primary key is editable. Arbitrary
   // SQL output (no stable row identity) and Redis results are read-only.
@@ -4119,6 +4244,24 @@ export function App() {
     );
   };
 
+  /// Patch a tab by id regardless of which tab is active. In-flight executions
+  /// use this so their result / running flag lands in the tab that started them
+  /// even if the user switches tabs meanwhile.
+  const patchTab = useCallback((id: string, patch: Partial<QueryTab>) => {
+    setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  }, []);
+
+  /// Write a per-tab execution banner and mirror it into the global `runInfo`
+  /// state only when that tab is the one on screen (the status bar reads the
+  /// mirror, which is re-synced on every tab switch).
+  const setTabRunInfo = useCallback(
+    (id: string, info: { kind: "ok" | "err" | "warn" | "info"; text: string } | null) => {
+      patchTab(id, { runInfo: info });
+      if (activeTabIdRef.current === id) _setRunInfo(info);
+    },
+    [patchTab]
+  );
+
   const refresh = useCallback(async () => {
     const t = await api.listTree();
     setTree(t);
@@ -4193,6 +4336,9 @@ export function App() {
 
   const runQuery = useCallback(async (forceFull = false) => {
     const t = active;
+    // One in-flight execution per tab. Other tabs remain fully usable — that's
+    // the whole point of the per-tab `running` flag.
+    if (t?.running) return;
     if (!t?.connId) {
       setRunInfo({ kind: "warn", text: "请先选择连接 / 数据库" });
       return;
@@ -4210,13 +4356,16 @@ export function App() {
     // Whole-table UPDATE/DELETE guardrail: confirm before running.
     const g = await guardWriteConfirm(q);
     if (!g.ok) return;
+    // Pin the execution to the tab that started it: result / banner / running
+    // flag must land back here even if the user switches tabs mid-query.
+    const tabId = t.id;
     clearEditState();
     setResultTab("data");
-    setRunInfo(null);
-    setRunning(true);
+    setTabRunInfo(tabId, null);
+    const t0 = performance.now();
+    patchTab(tabId, { running: true, busyStartedAt: t0 });
     setMultiResults(null);
     setMultiResultIdx(0);
-    const t0 = performance.now();
     try {
       // ③ Multi-result-set: split by `;` and execute each statement. If only
       // one statement is present, the behaviour is identical to before — no
@@ -4246,15 +4395,17 @@ export function App() {
         void api.logQuery(t.connId, t.db, q, t.qid);
         const ms = Math.round(performance.now() - t0);
         const first = results[0];
-        setActiveTab((tab) => ({ ...tab, sql: q, result: first, browseCtx: null }));
+        patchTab(tabId, { sql: q, result: first, browseCtx: null });
         setMultiResults(results);
+        setMultiResultsTabId(tabId);
         setMultiResultIdx(0);
         const affected = results.reduce<number>(
           (s, x) => s + ("affected" in x && x.affected ? x.affected : 0),
           0
         );
         const affText = affected > 0 ? ` · 共影响 ${affected} 行` : "";
-        setRunInfo(
+        setTabRunInfo(
+          tabId,
           lastError
             ? { kind: "warn", text: `⚠ ${ms}ms · ${results.length} 条语句 · 含错误` }
             : { kind: "ok", text: `✓ ${ms}ms · ${results.length} 条语句执行完成${affText}` }
@@ -4262,23 +4413,19 @@ export function App() {
       } else {
         const r = await api.executeQuery(t.connId, q, t.db, 0, pageSize, g.allowRisky);
         const ms = Math.round(performance.now() - t0);
-        setActiveTab((tab) => ({ ...tab, sql: q, result: r, browseCtx: null }));
+        patchTab(tabId, { sql: q, result: r, browseCtx: null });
         if (ranSelection) void api.logQuery(t.connId, t.db, fullDoc, t.qid);
         void api.logQuery(t.connId, t.db, q, t.qid);
-        setRunInfo(runStatFor(r, ms));
+        setTabRunInfo(tabId, runStatFor(r, ms));
       }
     } catch (e) {
       const ms = Math.round(performance.now() - t0);
-      setActiveTab((tab) => ({
-        ...tab,
-        result: errOut(String(e)),
-        browseCtx: null,
-      }));
-      setRunInfo({ kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
+      patchTab(tabId, { result: errOut(String(e)), browseCtx: null });
+      setTabRunInfo(tabId, { kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
     } finally {
-      setRunning(false);
+      patchTab(tabId, { running: false });
     }
-  }, [active, pageSize]);
+  }, [active, pageSize, patchTab, setTabRunInfo]);
 
   // Re-run the *currently displayed* SQL at a given page (pager navigation for
   // ad-hoc query results). Uses the tab's stored `sql` — i.e. the last executed
@@ -4287,28 +4434,29 @@ export function App() {
   // current `pageSize` state is used.
   const runQueryAt = useCallback(async (page: number, size?: number) => {
     const t = active;
-    if (!t?.connId) return;
+    if (!t?.connId || t.running) return;
     const q = t.sql;
     if (!q.trim()) return;
     const sz = size ?? pageSize;
-    setRunning(true);
-    setRunInfo(null);
+    const tabId = t.id;
+    setTabRunInfo(tabId, null);
+    const t0 = performance.now();
+    patchTab(tabId, { running: true, busyStartedAt: t0 });
     setMultiResults(null);
     setMultiResultIdx(0);
-    const t0 = performance.now();
     try {
       const r = await api.executeQuery(t.connId, q, t.db, page, sz);
       const ms = Math.round(performance.now() - t0);
-      setActiveTab((tab) => ({ ...tab, result: r, browseCtx: null }));
-      setRunInfo(runStatFor(r, ms));
+      patchTab(tabId, { result: r, browseCtx: null });
+      setTabRunInfo(tabId, runStatFor(r, ms));
     } catch (e) {
       const ms = Math.round(performance.now() - t0);
-      setActiveTab((tab) => ({ ...tab, result: errOut(String(e)), browseCtx: null }));
-      setRunInfo({ kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
+      patchTab(tabId, { result: errOut(String(e)), browseCtx: null });
+      setTabRunInfo(tabId, { kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
     } finally {
-      setRunning(false);
+      patchTab(tabId, { running: false });
     }
-  }, [active, pageSize]);
+  }, [active, pageSize, patchTab, setTabRunInfo]);
 
   // Run an arbitrary SQL on an explicit connection/database and show the result
   // in the active tab's result pane. Powers "run this referenced SQL" from a
@@ -4322,31 +4470,34 @@ export function App() {
         return;
       }
       if (!sql.trim()) return;
+      if (active?.running) return;
       // Whole-table UPDATE/DELETE guardrail: confirm before running.
       const g = await guardWriteConfirm(sql);
       if (!g.ok) return;
+      const tabId = activeTabIdRef.current;
+      const tabQid = active?.qid ?? null;
       clearEditState();
       setResultTab("data");
-      setRunInfo(null);
-      setRunning(true);
+      setTabRunInfo(tabId, null);
+      const t0 = performance.now();
+      patchTab(tabId, { running: true, busyStartedAt: t0 });
       setMultiResults(null);
       setMultiResultIdx(0);
-      const t0 = performance.now();
       try {
         const r = await api.executeQuery(connId, sql, db, 0, pageSize, g.allowRisky);
         const ms = Math.round(performance.now() - t0);
-        setActiveTab((tab) => ({ ...tab, sql, result: r, browseCtx: null }));
-        void api.logQuery(connId, db, sql, active?.qid ?? null);
-        setRunInfo(runStatFor(r, ms));
+        patchTab(tabId, { sql, result: r, browseCtx: null });
+        void api.logQuery(connId, db, sql, tabQid);
+        setTabRunInfo(tabId, runStatFor(r, ms));
       } catch (e) {
         const ms = Math.round(performance.now() - t0);
-        setActiveTab((tab) => ({ ...tab, result: errOut(String(e)), browseCtx: null }));
-        setRunInfo({ kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
+        patchTab(tabId, { result: errOut(String(e)), browseCtx: null });
+        setTabRunInfo(tabId, { kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
       } finally {
-        setRunning(false);
+        patchTab(tabId, { running: false });
       }
     },
-    [pageSize, active?.qid],
+    [pageSize, active?.qid, active?.running, patchTab, setTabRunInfo],
   );
 
   // 一键执行 AI 回复里的写语句（消息 SQL 代码块上的「执行」按钮）。走同一条
@@ -4598,6 +4749,7 @@ export function App() {
 
   const explainQuery = useCallback(async () => {
     const t = active;
+    if (t?.running) return;
     if (!t?.connId) {
       setRunInfo({ kind: "warn", text: "请先选择连接 / 数据库" });
       return;
@@ -4619,23 +4771,24 @@ export function App() {
     clearEditState();
     setExplainView(null);
     setResultTab("explain");
-    setRunInfo(null);
-    setRunning(true);
+    const tabId = t.id;
+    setTabRunInfo(tabId, null);
     const t0 = performance.now();
+    patchTab(tabId, { running: true, busyStartedAt: t0 });
     try {
       const db = t.db || browseCtx?.db || "";
       const v = await api.explainVisual(t.connId, q, db);
       const ms = Math.round(performance.now() - t0);
       setExplainView(v);
-      setRunInfo({ kind: "ok", text: `✓ ${ms}ms · 执行计划已生成（${v.format}）` });
+      setTabRunInfo(tabId, { kind: "ok", text: `✓ ${ms}ms · 执行计划已生成（${v.format}）` });
     } catch (e) {
       const ms = Math.round(performance.now() - t0);
       setExplainView(null);
-      setRunInfo({ kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
+      setTabRunInfo(tabId, { kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
     } finally {
-      setRunning(false);
+      patchTab(tabId, { running: false });
     }
-  }, [active, browseCtx, clearEditState]);
+  }, [active, browseCtx, clearEditState, patchTab, setTabRunInfo]);
 
   const selectConn = (id: string) => {
     setSelId(id);
@@ -4701,10 +4854,11 @@ export function App() {
       }
 
       let targetTabId: string;
+      const loadStartedAt = performance.now();
 
       if (isAlreadyInThisTableTab) {
         targetTabId = currentActiveId;
-        setActiveTab((t) => ({ ...t, loading: true }));
+        setActiveTab((t) => ({ ...t, loading: true, busyStartedAt: loadStartedAt }));
       } else if (existingTab) {
         targetTabId = existingTab.id;
         activeTabIdRef.current = existingTab.id;
@@ -4720,7 +4874,11 @@ export function App() {
           setFilterRowVisible(true);
         }
         setTabs((prev) =>
-          prev.map((t) => (t.id === existingTab.id ? { ...t, loading: true } : t))
+          prev.map((t) =>
+            t.id === existingTab.id
+              ? { ...t, loading: true, busyStartedAt: loadStartedAt }
+              : t
+          )
         );
       } else {
         // ★ 核心改进：双击表时 0ms 立即创建并激活 Tab，带 loading 状态！
@@ -4736,6 +4894,7 @@ export function App() {
           db,
           qid: genQid(),
           loading: true,
+          busyStartedAt: loadStartedAt,
         };
         tabFiltersRef.current[targetTabId] = {
           conditions: [],
@@ -4767,7 +4926,7 @@ export function App() {
               : t
           )
         );
-        setRunInfo(runStatFor(r, ms));
+        setTabRunInfo(targetTabId, runStatFor(r, ms));
       } catch (e) {
         const ms = Math.round(performance.now() - t0);
         setTabs((prev) =>
@@ -4781,10 +4940,10 @@ export function App() {
               : t
           )
         );
-        setRunInfo({ kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
+        setTabRunInfo(targetTabId, { kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
       }
     },
-    []
+    [setTabRunInfo]
   );
 
   // Execute full-table query with WHERE clause pushed down to database
@@ -4799,8 +4958,9 @@ export function App() {
     const whereClause = cleanWhere.replace(/^WHERE\s+/i, "").trim();
     const fullSql = `SELECT * FROM \`${db}\`.\`${table}\` WHERE ${whereClause} LIMIT ${ps};`;
     const t0 = performance.now();
+    const tabId = activeTabIdRef.current;
     try {
-      setActiveTab((t) => ({ ...t, loading: true }));
+      patchTab(tabId, { loading: true, busyStartedAt: t0 });
       const r = await api.executeQuery(
         connId,
         fullSql,
@@ -4815,17 +4975,16 @@ export function App() {
       if (r.kind === "table" && (!r.primaryKeys || r.primaryKeys.length === 0) && prevPks && prevPks.length > 0) {
         r.primaryKeys = prevPks;
       }
-      setActiveTab((t) => ({
-        ...t,
+      patchTab(tabId, {
         result: r,
         browseCtx: { connId, db, table, page: 0, pageSize: ps },
         loading: false,
-      }));
-      setRunInfo(runStatFor(r, ms));
+      });
+      setTabRunInfo(tabId, runStatFor(r, ms));
     } catch (e) {
       const ms = Math.round(performance.now() - t0);
-      setActiveTab((t) => ({ ...t, loading: false }));
-      setRunInfo({ kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
+      patchTab(tabId, { loading: false });
+      setTabRunInfo(tabId, { kind: "err", text: `✗ ${ms}ms · ${String(e)}` });
     }
   };
 
@@ -5372,6 +5531,7 @@ export function App() {
           </div>
           <div className="table-loading-sub">
             {active?.browseCtx ? `正在连接数据库执行查询 (第 ${(active.browseCtx.page || 0) + 1} 页)…` : "正在执行查询…"}
+            <ElapsedTimer prefix=" · 已耗时 " startedAt={active?.busyStartedAt} />
           </div>
         </div>
       );
@@ -5861,13 +6021,62 @@ export function App() {
     );
   };
 
+  /// Re-fetch structure + volume stats for the table currently shown, without
+  /// leaving the 数据体量 tab (INFORMATION_SCHEMA is a snapshot — especially
+  /// UPDATE_TIME and the row estimate drift).
+  const refreshStructureStats = async () => {
+    if (!structureView || structRefreshing) return;
+    const { connId, db, table } = structureView;
+    setStructRefreshing(true);
+    try {
+      const data = await api.describeTable(connId, db, table);
+      setStructureView((prev) =>
+        prev && prev.connId === connId && prev.db === db && prev.table === table
+          ? { ...prev, data }
+          : prev
+      );
+    } catch (e) {
+      showToast("刷新失败: " + String(e));
+    } finally {
+      setStructRefreshing(false);
+    }
+  };
+
+  /// Exact COUNT(*) for the shown table — explicit click only, because it is a
+  /// full scan on big InnoDB tables (the estimate above is instant).
+  const loadExactRowCount = async () => {
+    if (!structureView) return;
+    const { connId, db, table } = structureView;
+    const key = `${connId}|${db}|${table}`;
+    setExactRowCount({ key, loading: true, value: null, error: null });
+    try {
+      const n = await api.tableRowCount(connId, db, table, queryTimeoutSecs);
+      setExactRowCount({ key, loading: false, value: n, error: null });
+    } catch (e) {
+      setExactRowCount({ key, loading: false, value: null, error: String(e) });
+    }
+  };
+
   // Render the table structure view (ADR-020): a columns table (like
-  // DESCRIBE), an indexes table (grouped by index name), and the DDL in a
-  // scrollable <pre>. Shown in place of the data grid when `structureView`
-  // is set.
+  // DESCRIBE), an indexes table (grouped by index name), the volume stats and
+  // the DDL in a scrollable <pre>. Shown in place of the data grid when
+  // `structureView` is set.
   const renderStructure = () => {
     if (!structureView) return null;
-    const { data, db, table } = structureView;
+    const { connId, data, db, table } = structureView;
+
+    // Volume stats come from INFORMATION_SCHEMA.TABLES in the same
+    // describe_table round trip; `exact` is the on-demand COUNT(*) and is
+    // ignored when it belongs to a different table.
+    const stats: TableStats | null = data.stats ?? null;
+    const dataBytes = stats?.data_length ?? null;
+    const indexBytes = stats?.index_length ?? null;
+    const totalBytes = (dataBytes ?? 0) + (indexBytes ?? 0);
+    const hasSize = dataBytes != null || indexBytes != null;
+    const dataPct = totalBytes > 0 ? Math.round(((dataBytes ?? 0) / totalBytes) * 100) : 0;
+    const indexPct = totalBytes > 0 ? 100 - dataPct : 0;
+    const statsKey = `${connId}|${db}|${table}`;
+    const exact = exactRowCount && exactRowCount.key === statsKey ? exactRowCount : null;
 
     // Group index entries by index name
     const idxMap = new Map<string, { columns: string[]; unique: boolean }>();
@@ -5951,6 +6160,13 @@ export function App() {
           >
             <span>⚡ 索引列表</span>
             <span className="struct-tab-pill">{indexesList.length}</span>
+          </button>
+          <button
+            type="button"
+            className={"struct-subtab-btn" + (structSubTab === "volume" ? " active" : "")}
+            onClick={() => setStructSubTab("volume")}
+          >
+            <span>📊 数据体量</span>
           </button>
           <button
             type="button"
@@ -6092,7 +6308,151 @@ export function App() {
             </div>
           )}
 
-          {/* TAB 3: DDL 语句 */}
+          {/* TAB 3: 数据体量 */}
+          {structSubTab === "volume" && (
+            <div className="struct-volume-wrapper">
+              <div className="volume-toolbar">
+                <span className="volume-source">数据来源：INFORMATION_SCHEMA.TABLES</span>
+                <button
+                  type="button"
+                  className="struct-action-btn"
+                  onClick={() => void refreshStructureStats()}
+                  disabled={structRefreshing}
+                  title="重新读取表的大小、行数与更新时间"
+                >
+                  {structRefreshing ? "刷新中…" : "↻ 刷新统计"}
+                </button>
+              </div>
+              {stats ? (
+                <>
+                  {/* 总容量 + 数据/索引占比 */}
+                  <div className="volume-overview">
+                    <div className="volume-hero">
+                      <div className="volume-hero-label">表总大小</div>
+                      <div className="volume-hero-value">{hasSize ? fmtBytes(totalBytes) : "—"}</div>
+                      <div
+                        className="volume-ratio"
+                        role="img"
+                        aria-label={`数据占 ${dataPct}%，索引占 ${indexPct}%`}
+                      >
+                        <span className="volume-ratio-seg data" style={{ width: `${dataPct}%` }} />
+                        <span className="volume-ratio-seg index" style={{ width: `${indexPct}%` }} />
+                      </div>
+                      <div className="volume-legend">
+                        <span className="volume-legend-item">
+                          <i className="volume-legend-dot data" aria-hidden="true" />
+                          数据 <b>{dataPct}%</b>
+                        </span>
+                        <span className="volume-legend-item">
+                          <i className="volume-legend-dot index" aria-hidden="true" />
+                          索引 <b>{indexPct}%</b>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="volume-metrics">
+                      <div className="volume-metric">
+                        <span className="volume-metric-icon" aria-hidden="true">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                            <path d="M4 6h16M4 12h16M4 18h10" />
+                          </svg>
+                        </span>
+                        <div className="volume-metric-body">
+                          <div className="volume-metric-label">数据行数（估算）</div>
+                          <div className="volume-metric-value">
+                            {stats.table_rows != null ? fmtNum(stats.table_rows) : "—"}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="volume-metric">
+                        <span className="volume-metric-icon" aria-hidden="true">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <ellipse cx="12" cy="5" rx="8" ry="3" />
+                            <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+                            <path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" />
+                          </svg>
+                        </span>
+                        <div className="volume-metric-body">
+                          <div className="volume-metric-label">数据大小</div>
+                          <div className="volume-metric-value">{fmtBytes(stats.data_length)}</div>
+                        </div>
+                      </div>
+                      <div className="volume-metric">
+                        <span className="volume-metric-icon index" aria-hidden="true">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+                            <path d="m3 13 9 5 9-5" />
+                          </svg>
+                        </span>
+                        <div className="volume-metric-body">
+                          <div className="volume-metric-label">索引大小</div>
+                          <div className="volume-metric-value">{fmtBytes(stats.index_length)}</div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 精确行数：按需 COUNT(*)，不参与自动统计 */}
+                  <div className="volume-precise">
+                    <div className="volume-precise-main">
+                      <div className="volume-precise-head">
+                        <span className="volume-precise-label">精确行数</span>
+                        <span className="volume-precise-value">
+                          {exact?.loading ? (
+                            <span className="volume-precise-muted">统计中…</span>
+                          ) : exact?.value != null ? (
+                            fmtNum(exact.value)
+                          ) : exact?.error ? (
+                            <span className="volume-precise-error" title={exact.error}>统计失败</span>
+                          ) : (
+                            <span className="volume-precise-muted">未统计</span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="volume-precise-hint">执行 SELECT COUNT(*) · 大表可能较慢</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="struct-action-btn volume-precise-btn"
+                      onClick={() => void loadExactRowCount()}
+                      disabled={!!exact?.loading}
+                      title="执行 SELECT COUNT(*)，大表可能耗时较长"
+                    >
+                      {exact?.loading ? "统计中…" : exact?.value != null ? "重新统计" : "精确统计"}
+                    </button>
+                  </div>
+
+                  {/* 表属性明细 */}
+                  <div className="volume-facts">
+                    {[
+                      { label: "表类型", value: stats.table_type || "—" },
+                      { label: "存储引擎", value: stats.engine || "—" },
+                      { label: "行格式", value: stats.row_format || "—" },
+                      { label: "排序规则", value: stats.collation || "—" },
+                      {
+                        label: "自增当前值",
+                        value: stats.auto_increment != null ? fmtNum(stats.auto_increment) : "—",
+                      },
+                      { label: "碎片空间", value: fmtBytes(stats.data_free) },
+                      { label: "创建时间", value: stats.create_time || "—" },
+                      { label: "最后更新", value: stats.update_time || "—" },
+                    ].map((f) => (
+                      <div key={f.label} className="volume-fact">
+                        <div className="volume-fact-label">{f.label}</div>
+                        <div className="volume-fact-value" title={f.value}>{f.value}</div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="struct-empty-box">
+                  当前账号无法读取 INFORMATION_SCHEMA.TABLES，暂无体量数据
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: DDL 语句 */}
           {structSubTab === "ddl" && (
             <div className="struct-ddl-wrapper">
               <div className="struct-ddl-toolbar">
@@ -8433,14 +8793,25 @@ export function App() {
         ref={appContainerRef}
         className={"app" + (chatOpen ? "" : " chat-collapsed")}
         style={
-          chatOpen
-            ? ({
-                "--chat-width-val": `${chatWidth}px`,
-                gridTemplateColumns: `var(--sidebar-w) 1fr var(--chat-width-val, ${chatWidth}px)`,
-              } as React.CSSProperties)
-            : undefined
+          {
+            "--sidebar-w": `${sidebarWidth}px`,
+            ...(chatOpen
+              ? {
+                  "--chat-width-val": `${chatWidth}px`,
+                  gridTemplateColumns: `var(--sidebar-w) 1fr var(--chat-width-val, ${chatWidth}px)`,
+                }
+              : {}),
+          } as React.CSSProperties
         }
       >
+      <div
+        className="sidebar-resizer"
+        onMouseDown={startSidebarResize}
+        onDoubleClick={() => setSidebarWidth(248)}
+        title="拖动调整侧边栏宽度 · 双击恢复默认"
+        role="separator"
+        aria-orientation="vertical"
+      />
       <aside className="sidebar">
         <div className="sidebar-head">
           <span>连接</span>
@@ -8967,7 +9338,7 @@ export function App() {
               >
                 ✨ AI 编写
               </button>
-              <button className="primary" onClick={() => void runQuery()} title="执行查询 (Ctrl/Cmd+Enter)">
+              <button className="primary" onClick={() => void runQuery()} disabled={running} title="执行查询 (Ctrl/Cmd+Enter)">
                 执行
               </button>
               <div className="menu-anchor" ref={moreRef}>
@@ -9341,7 +9712,7 @@ export function App() {
               )}
             </div>
           )}
-          {multiResults && multiResults.length > 1 && resultTab === "data" && (
+          {multiResults && multiResultsTabId === active?.id && multiResults.length > 1 && resultTab === "data" && (
             <div className="multi-result-tabs">
               {multiResults.map((r, i) => {
                 const label = r.kind === "table"
@@ -9399,7 +9770,10 @@ export function App() {
         )}
         <div className={"status-bar" + (runInfo && (result != null || runInfo.kind === "err") ? " " + runInfo.kind : "")}>
           <span className="status-dot" />
-          <span className="status-text">{active?.loading ? "正在连接数据库加载表数据…" : running ? "执行中…" : (runInfo && (result != null || runInfo.kind === "err")) ? runInfo.text : "就绪"}</span>
+          <span className="status-text">
+            {active?.loading ? "正在连接数据库加载表数据…" : running ? "执行中…" : (runInfo && (result != null || runInfo.kind === "err")) ? runInfo.text : "就绪"}
+            {(active?.loading || running) && <ElapsedTimer prefix=" " startedAt={active?.busyStartedAt} />}
+          </span>
           {active?.connId && findConn(active.connId) && (
             <span className="status-conn">● {findConn(active.connId)!.name}</span>
           )}

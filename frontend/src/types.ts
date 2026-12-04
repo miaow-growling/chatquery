@@ -397,12 +397,29 @@ export interface IndexInfo {
   seq: number;
 }
 
+/// Physical volume of one table, from INFORMATION_SCHEMA.TABLES. `table_rows`
+/// is InnoDB's estimate (exact for MyISAM); sizes are byte counts.
+export interface TableStats {
+  table_type?: string | null;
+  engine?: string | null;
+  collation?: string | null;
+  row_format?: string | null;
+  table_rows?: number | null;
+  data_length?: number | null;
+  index_length?: number | null;
+  data_free?: number | null;
+  auto_increment?: number | null;
+  create_time?: string | null;
+  update_time?: string | null;
+}
+
 /// Full table structure: columns, indexes, and the CREATE TABLE DDL.
 export interface TableStructure {
   columns: ColumnDetail[];
   indexes: IndexInfo[];
   create_sql: string;
   table_comment?: string | null;
+  stats?: TableStats | null;
 }
 
 /// A foreign-key relationship (ADR-021). Each entry is one column referencing

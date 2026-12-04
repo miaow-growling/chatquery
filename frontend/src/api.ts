@@ -276,6 +276,15 @@ export const api = {
   // Fetch full table structure: columns, indexes, DDL (ADR-020).
   describeTable: (connId: string, database: string, table: string) =>
     invoke<TableStructure>("describe_table", { connId, database, table }),
+  // Exact row count for one table. Only fired from the explicit "精确统计"
+  // click in the volume tab — COUNT(*) is a full scan on big InnoDB tables.
+  tableRowCount: (connId: string, database: string, table: string, timeoutSecs?: number) =>
+    invoke<number>("table_row_count", {
+      connId,
+      database,
+      table,
+      timeoutSecs: timeoutSecs ?? getQueryTimeoutSecs(),
+    }),
   // List all FK relationships in a database (ADR-021). Powers the ER view.
   listRelationships: (connId: string, database: string) =>
     invoke<ForeignKeyInfo[]>("list_relationships", { connId, database }),

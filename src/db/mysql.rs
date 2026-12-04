@@ -1893,6 +1893,32 @@ pub struct IndexInfo {
     pub seq: u32,
 }
 
+/// Physical volume of one table, from `INFORMATION_SCHEMA.TABLES`.
+///
+/// `table_rows` is InnoDB's statistics estimate (exact for MyISAM/MEMORY) —
+/// cheap and usually good enough for "how big is this table" questions.
+/// For an exact number the UI offers an explicit COUNT(*) action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableStats {
+    /// BASE TABLE / VIEW.
+    pub table_type: Option<String>,
+    pub engine: Option<String>,
+    pub collation: Option<String>,
+    /// InnoDB row format: Dynamic / Compact / Compressed / Redundant.
+    pub row_format: Option<String>,
+    /// Estimated row count (InnoDB statistics).
+    pub table_rows: Option<u64>,
+    /// Data bytes (excluding indexes).
+    pub data_length: Option<u64>,
+    /// Index bytes.
+    pub index_length: Option<u64>,
+    /// Fragmented/free bytes inside the tablespace.
+    pub data_free: Option<u64>,
+    pub auto_increment: Option<u64>,
+    pub create_time: Option<String>,
+    pub update_time: Option<String>,
+}
+
 /// Full table structure: columns, indexes, and the CREATE TABLE DDL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableStructure {
@@ -1902,6 +1928,9 @@ pub struct TableStructure {
     pub create_sql: String,
     /// Table comment from INFORMATION_SCHEMA.TABLES.TABLE_COMMENT
     pub table_comment: Option<String>,
+    /// Data-volume stats (size / estimated rows / engine …). `None` when
+    /// INFORMATION_SCHEMA.TABLES is unavailable to this account.
+    pub stats: Option<TableStats>,
 }
 
 fn get_mysql_int_col(row: &sqlx::mysql::MySqlRow, col: &str) -> i64 {
@@ -1918,6 +1947,35 @@ fn get_mysql_int_col(row: &sqlx::mysql::MySqlRow, col: &str) -> i64 {
                 .map(|s| s.parse::<i64>().unwrap_or(0))
         })
         .unwrap_or(0)
+}
+
+/// Optional unsigned integer from an INFORMATION_SCHEMA row. BIGINT UNSIGNED
+/// columns decode as u64; older servers / driver paths may hand back i64 or a
+/// string, so mirror `get_mysql_int_col`'s tolerance but preserve NULL.
+fn get_mysql_opt_u64(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<u64> {
+    row.try_get::<Option<u64>, _>(col)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            row.try_get::<Option<i64>, _>(col)
+                .ok()
+                .flatten()
+                .map(|v| v.max(0) as u64)
+        })
+        .or_else(|| {
+            row.try_get::<Option<String>, _>(col)
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+}
+
+/// Optional non-empty text from an INFORMATION_SCHEMA row (NULL / "" → None).
+fn get_mysql_opt_text(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<String> {
+    row.try_get::<Option<String>, _>(col)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Fetch the full structure of a table: column details (with full type and
@@ -2012,24 +2070,75 @@ pub async fn describe_table(
             .try_get::<String, _>(1)
             .map_err(AppError::Sqlx)?;
 
-        // 4. Table Comment from INFORMATION_SCHEMA.TABLES
-        let table_comment: Option<String> = sqlx::query_scalar(
-            "SELECT CAST(TABLE_COMMENT AS CHAR) FROM INFORMATION_SCHEMA.TABLES \
+        // 4. Volume stats + table comment from INFORMATION_SCHEMA.TABLES.
+        //    One probe serves both: TABLE_COMMENT is what the header shows,
+        //    the size/row columns power the "数据体量" tab. A failure here
+        //    (restricted account / proxy oddity) must not break the whole
+        //    structure view, so it degrades to no stats.
+        let stats_row = sqlx::query(
+            "SELECT CAST(TABLE_COMMENT AS CHAR) AS TABLE_COMMENT, \
+                    CAST(ENGINE AS CHAR) AS ENGINE, \
+                    CAST(TABLE_COLLATION AS CHAR) AS TABLE_COLLATION, \
+                    CAST(ROW_FORMAT AS CHAR) AS ROW_FORMAT, \
+                    CAST(TABLE_TYPE AS CHAR) AS TABLE_TYPE, \
+                    CAST(CREATE_TIME AS CHAR) AS CREATE_TIME, \
+                    CAST(UPDATE_TIME AS CHAR) AS UPDATE_TIME, \
+                    TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, DATA_FREE, AUTO_INCREMENT \
+             FROM INFORMATION_SCHEMA.TABLES \
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
         )
         .bind(database)
         .bind(table)
         .fetch_optional(&pool)
         .await
-        .unwrap_or(None)
-        .filter(|s: &String| !s.trim().is_empty());
+        .ok()
+        .flatten();
+
+        let table_comment = stats_row
+            .as_ref()
+            .and_then(|row| get_mysql_opt_text(row, "TABLE_COMMENT"));
+
+        let stats = stats_row.map(|row| TableStats {
+            table_type: get_mysql_opt_text(&row, "TABLE_TYPE"),
+            engine: get_mysql_opt_text(&row, "ENGINE"),
+            collation: get_mysql_opt_text(&row, "TABLE_COLLATION"),
+            row_format: get_mysql_opt_text(&row, "ROW_FORMAT"),
+            table_rows: get_mysql_opt_u64(&row, "TABLE_ROWS"),
+            data_length: get_mysql_opt_u64(&row, "DATA_LENGTH"),
+            index_length: get_mysql_opt_u64(&row, "INDEX_LENGTH"),
+            data_free: get_mysql_opt_u64(&row, "DATA_FREE"),
+            auto_increment: get_mysql_opt_u64(&row, "AUTO_INCREMENT"),
+            create_time: get_mysql_opt_text(&row, "CREATE_TIME"),
+            update_time: get_mysql_opt_text(&row, "UPDATE_TIME"),
+        });
 
         Ok(TableStructure {
             columns,
             indexes,
             create_sql,
             table_comment,
+            stats,
         })
+    })
+    .await
+}
+
+/// Exact row count for a single table, on explicit user request only.
+///
+/// Deliberately separate from `query_paged`: that path wraps SELECTs in
+/// `SELECT COUNT(*) FROM (...)` (to feed the pager) which would scan a big
+/// InnoDB table twice. Here the COUNT runs exactly once, under the caller's
+/// timeout, so a huge table costs one full scan at most.
+pub async fn count_rows(cfg: &ConnectionConfig, database: &str, table: &str) -> Result<u64> {
+    with_stale_retry("mysql.count_rows", cfg, database, |_attempt| async {
+        let pool = connect_pool_db(cfg, database).await?;
+        let sql = format!("SELECT COUNT(*) FROM {}", qualified_table(database, table));
+        let row = sqlx::raw_sql(&sql)
+            .fetch_one(&pool)
+            .await
+            .map_err(AppError::Sqlx)?;
+        let n: i64 = row.try_get(0).map_err(AppError::Sqlx)?;
+        Ok(n.max(0) as u64)
     })
     .await
 }

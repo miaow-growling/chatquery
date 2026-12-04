@@ -372,8 +372,33 @@ button, input, select, textarea { font: inherit; color: inherit; }
   min-height: 0;
   overflow: hidden;
   background: transparent;
+  position: relative;
 }
 .app.chat-collapsed { grid-template-columns: var(--sidebar-w) 1fr 44px; }
+
+/* Draggable splitter between sidebar and main (mirrors .chat-splitter) */
+.sidebar-resizer {
+  position: absolute;
+  left: calc(var(--sidebar-w) - 3px);
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 40;
+  background: transparent;
+  transition: background var(--t-fast);
+}
+.sidebar-resizer:hover,
+.sidebar-resizer:active {
+  background: var(--brand);
+  opacity: 0.35;
+}
+/* Widen the grab area without changing the visible splitter */
+.sidebar-resizer::before {
+  content: "";
+  position: absolute;
+  inset: 0 -4px;
+}
 
 /* =====================  SIDEBAR  ===================== */
 .sidebar {
@@ -1306,6 +1331,15 @@ body.dragging-h .cm-editor {
   outline: none !important;
 }
 
+/* 焦点反馈由编辑器自带的光标 / 选区承担。全局 `:focus-visible` 的 3px
+   光环会贴满整个编辑区，看起来像给编辑器套了一圈卡片外框——编辑器范围
+   内一律关闭（含宿主 #editor 和 CodeMirror / Monaco 的所有内部节点）。 */
+.editor:focus-visible,
+.editor *:focus-visible {
+  box-shadow: none;
+  border-radius: 0;
+}
+
 .cm-scroller {
   overflow: auto;
   font-family: var(--font-mono, monospace);
@@ -1981,11 +2015,7 @@ body.dragging-h .cm-editor {
 .result-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--r-full);
-  padding: 2px;
+  gap: 6px;
 }
 .result-status {
   margin-left: 0;
@@ -3247,6 +3277,8 @@ th.col-selected { background: var(--sel-col-bg) !important; color: var(--text-pr
 .status-bar.warn .status-dot { background: var(--warning-500); }
 .status-bar.info .status-dot { background: var(--info-500); }
 .status-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+/* Live elapsed time while a query is running ("执行中… 3.2s"). */
+.run-elapsed { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text-tertiary); }
 .status-conn, .status-db { color: var(--text-tertiary); white-space: nowrap; }
 .status-db { color: var(--brand); }
 
@@ -8441,6 +8473,256 @@ select.field-input:disabled {
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* 7. 数据体量（大小 / 行数 / 引擎等，来自 INFORMATION_SCHEMA.TABLES） */
+.struct-volume-wrapper {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 1080px;
+}
+
+.volume-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.volume-source {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+/* Overview: total size + split bar on the left, key metrics on the right. */
+.volume-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 18px;
+  padding: 16px 18px;
+  background: var(--bg-surface, #1a1e26);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg, 10px);
+}
+
+.volume-hero {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+}
+
+.volume-hero-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+}
+
+.volume-hero-value {
+  margin-top: 4px;
+  font-size: 30px;
+  font-weight: 650;
+  line-height: 1.15;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.volume-ratio {
+  display: flex;
+  height: 8px;
+  margin-top: 12px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--border);
+}
+
+.volume-ratio-seg { height: 100%; transition: width var(--t-fast); }
+.volume-ratio-seg.data { background: var(--brand, #6366f1); }
+.volume-ratio-seg.index { background: var(--mysql-500, #38bdf8); }
+
+.volume-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.volume-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.volume-legend-item b {
+  color: var(--text-secondary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.volume-legend-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+}
+.volume-legend-dot.data { background: var(--brand, #6366f1); }
+.volume-legend-dot.index { background: var(--mysql-500, #38bdf8); }
+
+.volume-metrics {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  padding-left: 18px;
+  border-left: 1px solid var(--border-soft, var(--border));
+}
+
+.volume-metric {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+}
+.volume-metric + .volume-metric { border-top: 1px solid var(--border-soft, var(--border)); }
+
+.volume-metric-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  border-radius: 7px;
+  background: var(--brand-soft, rgba(99, 102, 241, 0.14));
+  color: var(--brand, #6366f1);
+}
+.volume-metric-icon.index {
+  background: var(--mysql-soft, rgba(56, 189, 248, 0.16));
+  color: var(--mysql-500, #38bdf8);
+}
+.volume-metric-icon svg { width: 15px; height: 15px; }
+
+.volume-metric-body { min-width: 0; }
+
+.volume-metric-label {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--text-tertiary);
+}
+
+.volume-metric-value {
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Exact COUNT(*): a deliberate action, kept apart from the cheap estimate. */
+.volume-precise {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 14px;
+  background: var(--bg-subtle, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border);
+  border-radius: var(--r-md, 8px);
+}
+
+.volume-precise-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.volume-precise-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.volume-precise-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.volume-precise-hint {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+
+.volume-precise-value {
+  font-family: var(--font-mono, monospace);
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.volume-precise-muted {
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+.volume-precise-error { font-size: 12px; font-weight: 500; color: var(--danger-500); }
+.volume-precise-btn { flex: 0 0 auto; }
+
+/* Table facts */
+.volume-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.volume-fact {
+  min-width: 0;
+  padding: 9px 12px;
+  background: var(--bg-surface, #1a1e26);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md, 8px);
+}
+
+.volume-fact-label {
+  margin-bottom: 3px;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+
+.volume-fact-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 780px) {
+  .volume-overview { grid-template-columns: 1fr; }
+  .volume-metrics {
+    padding-top: 8px;
+    padding-left: 0;
+    border-top: 1px solid var(--border-soft, var(--border));
+    border-left: none;
+  }
+}
+
+@media (max-width: 900px) { .volume-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 680px) { .volume-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 440px) { .volume-facts { grid-template-columns: 1fr; } }
 
 .struct-empty-box {
   padding: 36px 16px;

@@ -227,6 +227,7 @@ fn main() {
             insert_row,
             delete_row,
             describe_table,
+            table_row_count,
             list_relationships,
             get_key_status,
             set_encryption_key,

@@ -1421,6 +1421,35 @@ pub async fn describe_table(
         .map_err(|e| e.to_string())
 }
 
+/// Exact row count for one table, fired only by the explicit "精确统计" click
+/// in the structure view's 数据体量 tab. Full scan on big InnoDB tables, so it
+/// shares the per-call query timeout (settings → 通用, default 300s) instead
+/// of hanging the IPC forever.
+#[tauri::command]
+pub async fn table_row_count(
+    state: State<'_, AppState>,
+    conn_id: String,
+    database: String,
+    table: String,
+    timeout_secs: Option<u64>,
+) -> Result<u64, String> {
+    let cfg = resolve_cfg(&state, &conn_id).ok_or_else(|| "连接未找到".to_string())?;
+    if cfg.db_type != DbType::Mysql {
+        return Err("仅 MySQL 连接支持精确行数统计".to_string());
+    }
+    let secs = timeout_secs.unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS).max(1);
+    match timeout(
+        std::time::Duration::from_secs(secs),
+        chatquery::db::mysql::count_rows(&cfg, &database, &table),
+    )
+    .await
+    {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("统计超时（>{secs}s）")),
+    }
+}
+
 /// List all foreign-key relationships in a database (ADR-021). Powers the ER /
 /// table-relationship view. MySQL only — Redis has no schema to describe.
 #[tauri::command]
