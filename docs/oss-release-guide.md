@@ -58,7 +58,7 @@ OSS_PREFIX=chatquery/releases
 OSS_PUBLIC_DOMAIN=
 
 # 自动更新签名私钥（用于生成防篡改签名文件 .sig，由 tauri signer 生成）
-TAURI_SIGNING_PRIVATE_KEY="dW50cnVzdGVkIGNvbW1lbnQ6IHJzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5C..."
+TAURI_SIGNING_PRIVATE_KEY="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 ```
 

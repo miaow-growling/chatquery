@@ -172,12 +172,15 @@ mod tests {
         assert!(trace.redundant_calls.is_empty());
         assert!(trace.usage.is_none());
 
-        // Also test the real line in the log file if it exists
-        if let Ok(content) = std::fs::read_to_string("/Users/<user>/Library/Logs/com.chatquery.app/agent-trace.jsonl") {
-            for line in content.lines() {
-                if !line.trim().is_empty() {
-                    let t: TurnTrace = serde_json::from_str(line).expect("real log line must deserialize");
-                    assert!(!t.turn_id.is_empty());
+        // Also test the real line in the log file if CHATQUERY_TRACE_FILE points to it
+        if let Ok(path) = std::env::var("CHATQUERY_TRACE_FILE") {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                for line in content.lines() {
+                    if !line.trim().is_empty() {
+                        let t: TurnTrace =
+                            serde_json::from_str(line).expect("real log line must deserialize");
+                        assert!(!t.turn_id.is_empty());
+                    }
                 }
             }
         }
