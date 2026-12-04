@@ -63,7 +63,23 @@ jobs:
 
       - powershell: |
           Set-Location -Path "$(System.DefaultWorkingDirectory)\frontend"
-          npm install --registry=https://registry.npmjs.org --prefer-offline
+          $cli = "node_modules\@tauri-apps\cli\tauri.js"
+          Write-Host ("node: " + (node -v) + "  npm: " + (npm -v) + "  arch: " + (node -p "process.arch"))
+          Write-Host ("npm omit 配置: [" + (npm config get omit) + "]")
+          # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
+          npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $cli)) {
+            Write-Host "⚠️ 安装后未找到 Tauri CLI，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
+            npm ci --include=dev --registry=https://registry.npmjs.org
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Test-Path $cli)) {
+            Write-Host "##vso[task.logissue type=error]前端依赖缺少 @tauri-apps/cli，无法打包。"
+            Write-Host "##vso[task.logissue type=error]请检查 npm 是否忽略了 devDependencies（npm config get omit / NODE_ENV）。"
+            exit 1
+          }
+          Write-Host "Tauri CLI 已就绪: $cli"
         displayName: '安装前端依赖 (npm install)'
 
       - powershell: |
@@ -75,7 +91,9 @@ jobs:
           if ($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -like '$(*') {
             $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
           }
-          npx --prefix frontend tauri build --ci --bundles nsis
+          # 直接调用本地 Tauri CLI（不经过 npx，避免回退下载无 bin 的 tauri 包）
+          node scripts/tauri-cli.mjs build --ci --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path "src-tauri\target\release\chatquery.exe") {
             Copy-Item -Path "src-tauri\target\release\chatquery.exe" -Destination "src-tauri\target\release\bundle\nsis\智询_免安装绿色版.exe"
           }
@@ -161,10 +179,25 @@ jobs:
 
       - script: |
           cd frontend
-          npm install --registry=https://registry.npmjs.org --prefer-offline
+          cli="node_modules/@tauri-apps/cli/tauri.js"
+          echo "node: $(node -v)  npm: $(npm -v)  arch: $(node -p 'process.arch')"
+          echo "npm omit 配置: [$(npm config get omit)]"
+          # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
+          npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline
+          if [ ! -f "$cli" ]; then
+            echo "⚠️ 安装后未找到 Tauri CLI，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
+            npm ci --include=dev --registry=https://registry.npmjs.org
+          fi
+          if [ ! -f "$cli" ]; then
+            echo "##vso[task.logissue type=error]前端依赖缺少 @tauri-apps/cli，无法打包。"
+            echo "##vso[task.logissue type=error]请检查 npm 是否忽略了 devDependencies（npm config get omit / NODE_ENV）。"
+            exit 1
+          fi
+          echo "Tauri CLI 已就绪: $(pwd)/$cli"
         displayName: '安装前端依赖 (npm install)'
 
       - script: |
+          set -eo pipefail
           export CI="true"
           if [[ "$TAURI_SIGNING_PRIVATE_KEY" == "\$(TAURI_SIGNING_PRIVATE_KEY)" ]]; then
             unset TAURI_SIGNING_PRIVATE_KEY
@@ -174,10 +207,11 @@ jobs:
           fi
 
           echo "=== [1/2] 打包 Apple Silicon 原生版 (aarch64-apple-darwin) ==="
-          npx --prefix frontend tauri build --ci --target aarch64-apple-darwin
+          # 直接调用本地 Tauri CLI（不经过 npx，避免回退下载无 bin 的 tauri 包）
+          node scripts/tauri-cli.mjs build --ci --target aarch64-apple-darwin
 
           echo "=== [2/2] 打包 Intel 芯片兼容版 (x86_64-apple-darwin) ==="
-          npx --prefix frontend tauri build --ci --target x86_64-apple-darwin
+          node scripts/tauri-cli.mjs build --ci --target x86_64-apple-darwin
         displayName: '打包 Tauri macOS 应用 (arm64 + x64 双架构)'
         env:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
@@ -293,10 +327,25 @@ jobs:
 
       - script: |
           cd frontend
-          npm install --registry=https://registry.npmjs.org --prefer-offline
+          cli="node_modules/@tauri-apps/cli/tauri.js"
+          echo "node: $(node -v)  npm: $(npm -v)  arch: $(node -p 'process.arch')"
+          echo "npm omit 配置: [$(npm config get omit)]"
+          # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
+          npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline
+          if [ ! -f "$cli" ]; then
+            echo "⚠️ 安装后未找到 Tauri CLI，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
+            npm ci --include=dev --registry=https://registry.npmjs.org
+          fi
+          if [ ! -f "$cli" ]; then
+            echo "##vso[task.logissue type=error]前端依赖缺少 @tauri-apps/cli，无法打包。"
+            echo "##vso[task.logissue type=error]请检查 npm 是否忽略了 devDependencies（npm config get omit / NODE_ENV）。"
+            exit 1
+          fi
+          echo "Tauri CLI 已就绪: $(pwd)/$cli"
         displayName: '安装前端依赖 (npm install)'
 
       - script: |
+          set -eo pipefail
           export CI="true"
           if [[ "$TAURI_SIGNING_PRIVATE_KEY" == "\$(TAURI_SIGNING_PRIVATE_KEY)" ]]; then
             unset TAURI_SIGNING_PRIVATE_KEY
@@ -304,7 +353,8 @@ jobs:
           if [[ "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" == "\$(TAURI_SIGNING_PRIVATE_KEY_PASSWORD)" ]]; then
             export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
           fi
-          npx --prefix frontend tauri build --ci
+          # 直接调用本地 Tauri CLI（不经过 npx，避免回退下载无 bin 的 tauri 包）
+          node scripts/tauri-cli.mjs build --ci
           # 清理 AppImage 打包过程中生成的未压缩临时目录（约 270MB），避免作为构建产物被上传
           rm -rf src-tauri/target/release/bundle/appimage/*.AppDir
           # 自动归集构建产物至 dist-artifacts/linux

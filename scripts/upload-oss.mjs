@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { execSync, spawnSync } from 'node:child_process';
+import { runTauri } from './tauri-cli.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -136,11 +137,9 @@ function ensureSignature(targetFile, privateKey, password = '') {
       TAURI_SIGNING_PRIVATE_KEY: privateKey,
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password,
     };
-    const cmd = `npx --prefix frontend tauri signer sign "${targetFile}"`;
-    execSync(cmd, {
+    runTauri(['signer', 'sign', targetFile], {
       cwd: ROOT_DIR,
       env,
-      stdio: 'inherit',
     });
     if (fs.existsSync(sigFile)) {
       return fs.readFileSync(sigFile, 'utf-8').trim();
@@ -165,53 +164,25 @@ function performBuildIfRequested(privateKey, password = '') {
   const isMac = process.platform === 'darwin';
 
   if (isWin) {
-    execSync('npx --prefix frontend tauri build --ci --bundles nsis', {
-      cwd: ROOT_DIR,
-      env,
-      stdio: 'inherit',
-    });
+    runTauri(['build', '--ci', '--bundles', 'nsis'], { cwd: ROOT_DIR, env });
   } else if (isMac) {
     const arch = getArgValue('--target') || getArgValue('--arch');
     if (arch === 'arm64' || arch === 'aarch64') {
       console.log('🍎 正在打包 Apple Silicon (arm64) 架构...');
-      execSync('npx --prefix frontend tauri build --ci --target aarch64-apple-darwin', {
-        cwd: ROOT_DIR,
-        env,
-        stdio: 'inherit',
-      });
+      runTauri(['build', '--ci', '--target', 'aarch64-apple-darwin'], { cwd: ROOT_DIR, env });
     } else if (arch === 'x64' || arch === 'x86_64') {
       console.log('🍎 正在打包 Intel (x64) 架构...');
-      execSync('npx --prefix frontend tauri build --ci --target x86_64-apple-darwin', {
-        cwd: ROOT_DIR,
-        env,
-        stdio: 'inherit',
-      });
+      runTauri(['build', '--ci', '--target', 'x86_64-apple-darwin'], { cwd: ROOT_DIR, env });
     } else if (arch === 'all') {
       console.log('🍎 正在打包 Apple Silicon (arm64) 架构...');
-      execSync('npx --prefix frontend tauri build --ci --target aarch64-apple-darwin', {
-        cwd: ROOT_DIR,
-        env,
-        stdio: 'inherit',
-      });
+      runTauri(['build', '--ci', '--target', 'aarch64-apple-darwin'], { cwd: ROOT_DIR, env });
       console.log('🍎 正在打包 Intel (x64) 架构...');
-      execSync('npx --prefix frontend tauri build --ci --target x86_64-apple-darwin', {
-        cwd: ROOT_DIR,
-        env,
-        stdio: 'inherit',
-      });
+      runTauri(['build', '--ci', '--target', 'x86_64-apple-darwin'], { cwd: ROOT_DIR, env });
     } else {
-      execSync('npx --prefix frontend tauri build --ci', {
-        cwd: ROOT_DIR,
-        env,
-        stdio: 'inherit',
-      });
+      runTauri(['build', '--ci'], { cwd: ROOT_DIR, env });
     }
   } else {
-    execSync('npx --prefix frontend tauri build --ci', {
-      cwd: ROOT_DIR,
-      env,
-      stdio: 'inherit',
-    });
+    runTauri(['build', '--ci'], { cwd: ROOT_DIR, env });
   }
   console.log('✅ Tauri 打包完成！\n');
 }

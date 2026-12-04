@@ -34,7 +34,12 @@ jobs:
       - name: Install frontend dependencies
         run: |
           cd frontend
-          npm ci
+          # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
+          npm ci --include=dev
+          if (-not (Test-Path "node_modules/@tauri-apps/cli/tauri.js")) {
+            Write-Error "前端依赖缺少 @tauri-apps/cli，无法打包。"
+            exit 1
+          }
 
       - name: Build frontend
         run: |
@@ -47,7 +52,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          npx --prefix frontend tauri build --ci --bundles nsis
+          # 直接调用本地 Tauri CLI（不经过 npx，避免回退下载无 bin 的 tauri 包）
+          node scripts/tauri-cli.mjs build --ci --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path "src-tauri/target/release/chatquery.exe") {
             Copy-Item -Path "src-tauri/target/release/chatquery.exe" -Destination "src-tauri/target/release/bundle/nsis/智询_免安装绿色版.exe"
           }
