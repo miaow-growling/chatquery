@@ -113,7 +113,8 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 **需要的 token**：在 GitHub -> **Settings** -> **Developer settings** -> **Fine-grained tokens** 创建，`Repository access` 只勾选本仓库，`Repository permissions` 里把 **Contents** 设为 **Read and write**。然后以变量名 `GH_TOKEN`（标记为 Secret）添加到 Azure DevOps 的 `Library -> aliyun-oss-chatquery` 变量组。token 只放在变量组里，不要写进仓库的任何文件。
 
 - Release 的标签：由 `v*` 标签触发时就是该标签；手动运行时取 `src-tauri/tauri.conf.json` 的版本号加 `v` 前缀，远端没有这个标签时会在当前提交上创建。
-- 同名附件先删后传，重复运行的结果是确定的；三个平台并行执行，各传各的文件。
+- 附件名统一用 ASCII：GitHub 存储附件时会把文件名里的中文字符直接去掉（`智询_0.1.1_amd64.deb` 会变成 `_0.1.1_amd64.deb`），所以上传前先改名：产品名写作 `ChatQuery`，“免安装绿色版” 写作 `portable`，例如 `ChatQuery_0.1.1_amd64.deb`、`ChatQuery_portable.exe`。只影响 GitHub Release 上的附件名，OSS 上的文件名不变。
+- 同名附件先删后传，重复运行的结果是确定的；此前被去掉中文名的旧附件、误传的打包中间文件，重新运行时会自动删除。三个平台并行执行，各传各的文件。
 - 未配置 `GH_TOKEN` 时该步骤只发出 Warning 并跳过，不影响构建与 OSS 上传。
 
 本地演练（只列出将要上传的文件，不发起任何请求）：

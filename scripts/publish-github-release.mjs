@@ -13,8 +13,13 @@
  *
  * 标签的确定顺序：--tag 参数 > 触发构建的 git 标签 > src-tauri/tauri.conf.json 的版本号加 v 前缀。
  *
+ * 附件名：GitHub 存储附件时会直接剥离文件名中的非 ASCII 字符（智询_0.1.1_amd64.deb 会变成
+ * _0.1.1_amd64.deb），所以上传前主动改成可读的 ASCII 名：产品名换成 ChatQuery，
+ * "免安装绿色版" 换成 portable。只影响 GitHub Release 上的附件名，OSS 上的文件名不变。
+ * 重新运行时会删除此前被剥离坏的旧附件、误传的打包中间文件，不需要手动清理。
+ *
  * 三个平台的 job 并行执行，可能同时创建同一个 Release：创建冲突时改为读取已存在的那个。
- * 同名附件先删再传，重复运行不会因"附件已存在"失败。
+ * 同名附件先删再传，重复运行不会因"附件已存在"失败。上传后回读一次，确认附件都在、旧附件已清理。
  *
  * 只使用 Node 内置的 fetch，不依赖 gh 命令或第三方包。
  */
@@ -27,6 +32,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const API = 'https://api.github.com';
 const DEFAULT_REPO = 'miaow-growling/chatquery';
+// 产品名在 GitHub Release 附件名中的 ASCII 写法
+const ASCII_PRODUCT = 'ChatQuery';
+// 打 .deb 包时的中间文件，不是产物；此前误传过的，重新运行时删掉
+const JUNK_NAMES = ['control.tar.gz', 'data.tar.gz', 'debian-binary'];
 const BASE_HEADERS = {
   Accept: 'application/vnd.github+json',
   'X-GitHub-Api-Version': '2022-11-28',
@@ -54,6 +63,16 @@ function parseArgs(argv) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** GitHub 剥离非 ASCII 字符后的名字，用于找到此前上传时被改坏的旧附件。 */
+const stripNonAscii = (name) => name.replace(/[^\x20-\x7E]/g, '');
+
+/** 把产物文件名转成 GitHub 上可读的 ASCII 名。 */
+function toAsciiName(name, productName) {
+  let out = name;
+  if (productName) out = out.split(productName).join(ASCII_PRODUCT);
+  return out.split('免安装绿色版').join('portable');
+}
 
 /** GitHub 的错误响应里 message 是给人看的，errors 是字段级明细。 */
 function describeError(data) {
@@ -118,21 +137,66 @@ async function ensureRelease({ repo, tag, token, commitish, ref }) {
   throw new Error(`创建 Release ${tag} 失败（HTTP ${res.status}）：${describeError(res.data)}`);
 }
 
-async function uploadAsset({ repo, token, release, filePath, name }) {
-  // 同名附件先删再传，保证重复运行结果是确定的
-  const existing = (release.assets || []).find((a) => a.name === name);
-  if (existing) {
-    const del = await api('DELETE', `/repos/${repo}/releases/assets/${existing.id}`, { token });
-    if (!del.ok) throw new Error(`删除旧附件 ${name} 失败（HTTP ${del.status}）：${describeError(del.data)}`);
+/**
+ * 删除 Release 上的一个附件，并从本地快照里移除。
+ * 并行的 job 可能已经删过同一个附件，404 视为完成，不算失败。
+ */
+async function deleteAsset({ repo, token, assets, asset, reason }) {
+  const res = await api('DELETE', `/repos/${repo}/releases/assets/${asset.id}`, { token });
+  if (!res.ok && res.status !== 404) {
+    throw new Error(`删除旧附件 ${asset.name} 失败（HTTP ${res.status}）：${describeError(res.data)}`);
   }
+  const index = assets.indexOf(asset);
+  if (index >= 0) assets.splice(index, 1);
+  console.log(res.ok ? `   🗑  已删除旧附件 ${asset.name}（${reason}）` : `   🗑  旧附件 ${asset.name} 已被并行的 job 删除`);
+}
 
-  const content = await fs.promises.readFile(filePath);
-  const uploadUrl = release.upload_url.replace(/\{.*$/, '');
+/**
+ * 决定每个文件的 GitHub 附件名。
+ * - 同名附件先删后传，保证重复运行结果是确定的
+ * - 中文原名被 GitHub 剥离过的旧附件：改成 ASCII 名后名字变了，旧的那份要删
+ */
+function planUploads({ files, dir, productName }) {
+  const skipped = [];
+  const notes = [];
+  const uploads = [];
+  const seen = new Map();
+  for (const file of files) {
+    const original = path.relative(dir, file).split(path.sep).join('/');
+    if (JUNK_NAMES.includes(path.basename(file))) {
+      skipped.push({ original, reason: '打包中间文件' });
+      continue;
+    }
+    if (productName && [`${productName}.app.tar.gz`, `${productName}.app.tar.gz.sig`].includes(path.basename(file))) {
+      // 不带架构的 .app.tar.gz 是 OSS 用的兼容别名，内容与 x64 那份相同
+      skipped.push({ original, reason: '仅 OSS 使用的兼容别名' });
+      continue;
+    }
+    if (fs.statSync(file).size === 0) {
+      skipped.push({ original, reason: '空文件' });
+      continue;
+    }
+    let name = toAsciiName(original, productName);
+    const cleaned = stripNonAscii(name);
+    if (cleaned !== name) {
+      notes.push(`${original} 的文件名含无法映射的中文，按 ${cleaned} 上传`);
+      name = cleaned;
+    }
+    if (seen.has(name)) throw new Error(`两个文件改写成同一个附件名 ${name}: ${seen.get(name)} 与 ${original}`);
+    seen.set(name, original);
+    const stripped = stripNonAscii(original);
+    uploads.push({ file, original, name, legacyName: stripped !== name ? stripped : null });
+  }
+  return { skipped, notes, uploads };
+}
+
+async function uploadAsset({ token, uploadUrl, item }) {
+  const content = await fs.promises.readFile(item.file);
   let last = null;
   // 删除在服务端完全生效前，同名上传可能短暂返回 422，重试几次
   for (let attempt = 0; attempt < 4; attempt++) {
     if (attempt > 0) await sleep(2000);
-    const res = await fetch(`${uploadUrl}?name=${encodeURIComponent(name)}`, {
+    const res = await fetch(`${uploadUrl}?name=${encodeURIComponent(item.name)}`, {
       method: 'POST',
       headers: {
         ...BASE_HEADERS,
@@ -154,7 +218,7 @@ async function uploadAsset({ repo, token, release, filePath, name }) {
     last = { status: res.status, data };
     if (res.status !== 422) break;
   }
-  throw new Error(`上传 ${name} 失败（HTTP ${last.status}）：${describeError(last.data)}`);
+  throw new Error(`上传 ${item.name} 失败（HTTP ${last.status}）：${describeError(last.data)}`);
 }
 
 /** 递归列出产物目录下的全部文件。 */
@@ -197,14 +261,14 @@ async function main() {
     return;
   }
 
+  const conf = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'src-tauri/tauri.conf.json'), 'utf8'));
+  const productName = conf.productName || '智询';
+
   // 标签：--tag > 触发构建的 git 标签 > tauri.conf.json 的版本号
   const branch = (process.env.BUILD_SOURCEBRANCH || '').trim();
   let tag = args.tag;
   if (!tag && branch.startsWith('refs/tags/')) tag = branch.slice('refs/tags/'.length);
-  if (!tag) {
-    const conf = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'src-tauri/tauri.conf.json'), 'utf8'));
-    tag = `v${conf.version}`;
-  }
+  if (!tag) tag = `v${conf.version}`;
   const commitish = (process.env.BUILD_SOURCEVERSION || '').trim() || currentCommit();
   const ref = branch || '当前提交';
 
@@ -213,10 +277,10 @@ async function main() {
     console.log(`##vso[task.logissue type=warning]产物目录不存在，跳过 GitHub Release 上传: ${args.dir}`);
     return;
   }
-  const files = listFiles(dir);
-  const skipped = files.filter((f) => fs.statSync(f).size === 0);
-  const uploads = files.filter((f) => fs.statSync(f).size > 0);
-  for (const f of skipped) console.log(`⚠️  跳过空文件: ${path.relative(dir, f)}`);
+
+  const { skipped, notes, uploads } = planUploads({ files: listFiles(dir), dir, productName });
+  for (const s of skipped) console.log(`⚠️  不上传: ${s.original}（${s.reason}）`);
+  for (const n of notes) console.log(`ℹ️  ${n}`);
   if (uploads.length === 0) {
     console.log(`##vso[task.logissue type=warning]产物目录为空，跳过 GitHub Release 上传: ${args.dir}`);
     return;
@@ -225,36 +289,94 @@ async function main() {
   console.log('📦 GitHub Release 上传');
   console.log(`   仓库: ${args.repo}   标签: ${tag}   提交: ${String(commitish).slice(0, 7)}（${ref}）`);
   console.log(`   触发方式: ${process.env.BUILD_REASON || '(非 Azure 环境)'}   产物目录: ${args.dir}`);
-  for (const f of uploads) console.log(`   - ${path.relative(dir, f)}  (${fmtSize(fs.statSync(f).size)})`);
+  for (const item of uploads) {
+    const renamed = item.name !== item.original ? `  ←  ${item.original}` : '';
+    console.log(`   - ${item.name}  (${fmtSize(fs.statSync(item.file).size)})${renamed}`);
+  }
+
+  // 重新运行时需要清理的旧附件：被 GitHub 剥离过中文名的、此前误传的打包中间文件
+  const staleNames = [...new Set([...uploads.map((u) => u.legacyName), ...JUNK_NAMES].filter(Boolean))];
+  const staleSkipped = skipped.map((s) => stripNonAscii(s.original)).filter((n) => !uploads.some((u) => u.name === n));
+  const allStale = [...new Set([...staleNames, ...staleSkipped])];
 
   if (args.dryRun) {
+    if (allStale.length > 0) {
+      console.log('\n   如 Release 上存在以下旧附件，正式运行时会先删除：');
+      for (const n of allStale) console.log(`     · ${n}`);
+    }
     console.log('\nℹ️  --dry-run：未发起任何网络请求。');
     return;
   }
 
   const { release, created } = await ensureRelease({ repo: args.repo, tag, token, commitish, ref });
   console.log(`\n${created ? '✅ 已创建' : '✅ 已找到'} Release ${tag}: ${release.html_url}`);
+  const assets = release.assets || [];
 
+  // 先清理旧附件，再上传。assets 是本次运行内的快照，删除后同步移除
+  for (const name of allStale) {
+    const hit = assets.find((a) => a.name === name);
+    if (hit) {
+      await deleteAsset({ repo: args.repo, token, assets, asset: hit, reason: JUNK_NAMES.includes(name) ? '打包中间文件' : '中文文件名被 GitHub 剥离' });
+    }
+  }
+  for (const item of uploads) {
+    const hit = assets.find((a) => a.name === item.name);
+    if (hit) await deleteAsset({ repo: args.repo, token, assets, asset: hit, reason: '同名替换' });
+  }
+
+  const uploadUrl = release.upload_url.replace(/\{.*$/, '');
   const failures = [];
-  for (const f of uploads) {
-    const name = path.relative(dir, f).split(path.sep).join('/');
+  const failedItems = new Set();
+  for (const item of uploads) {
     try {
-      const asset = await uploadAsset({ repo: args.repo, token, release, filePath: f, name });
-      console.log(`   ⬆️  ${name}  ✓  ${fmtSize(fs.statSync(f).size)}`);
+      const asset = await uploadAsset({ token, uploadUrl, item });
+      console.log(`   ⬆️  ${item.name}  ✓  ${fmtSize(fs.statSync(item.file).size)}`);
       console.log(`      ${asset.browser_download_url}`);
     } catch (err) {
-      failures.push(name);
-      console.error(`   ⬆️  ${name}  ✗  ${err.message}`);
+      failedItems.add(item);
+      failures.push(`${item.name}（${err.message}）`);
+      console.error(`   ⬆️  ${item.name}  ✗  ${err.message}`);
     }
   }
 
+  // 回读一次确认最终状态：接口返回成功不等于附件已出现在 Release 上，旧附件也可能没删干净
+  const final = await api('GET', `/repos/${args.repo}/releases/tags/${encodeURIComponent(tag)}`, { token });
+  if (!final.ok) throw new Error(`回读 Release ${tag} 失败（HTTP ${final.status}）：${describeError(final.data)}`);
+  const finalNames = [...new Set((final.data.assets || []).map((a) => a.name))];
+  // 已经报过失败的不再重复报，只看其余"上传成功"的是否真的在
+  const missing = uploads.filter((u) => !failedItems.has(u) && !finalNames.includes(u.name)).map((u) => u.name);
+  if (missing.length > 0) failures.push(`${missing.join('、')}（上传接口返回成功，但回读时不在 Release 上）`);
   if (failures.length > 0) {
-    throw new Error(`以下 ${failures.length} 个附件上传失败: ${failures.join(', ')}`);
+    throw new Error(`以下附件未能上传到 Release ${tag}：\n${failures.map((f) => `   - ${f}`).join('\n')}`);
   }
-  console.log(`\n🎉 已上传 ${uploads.length} 个附件到 GitHub Release ${tag}。`);
+  const leftover = allStale.filter((n) => finalNames.includes(n));
+  if (leftover.length > 0) {
+    console.log(`##vso[task.logissue type=warning]Release 上仍有 ${leftover.length} 个旧附件未被清理，稍后重新运行即可：${leftover.join('、')}`);
+  }
+  console.log(`\n🎉 已上传 ${uploads.length} 个附件到 GitHub Release ${tag}，该 Release 现有 ${finalNames.length} 个附件。`);
 }
 
-main().catch((err) => {
-  console.error('❌ GitHub Release 上传失败:', err.message);
-  process.exit(1);
-});
+export { main };
+
+/**
+ * 直接用 node 运行本文件时为真；被别的脚本 import 时为假。
+ * Node 解析入口模块时取的是真实路径，而 process.argv[1] 可能是经软链接的路径
+ * （macOS 的 /tmp 就是 /private/tmp 的软链接），两侧都取真实路径再比较，
+ * 否则会被误判成"被 import"，什么都不做却以成功退出。
+ */
+function isDirectRun() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync.native(process.argv[1]) === fs.realpathSync.native(fileURLToPath(import.meta.url));
+  } catch {
+    // process.argv[1] 不是存在的文件（如 node -e、从标准输入读取），不是直接运行
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  main().catch((err) => {
+    console.error('❌ GitHub Release 上传失败:', err.message);
+    process.exit(1);
+  });
+}

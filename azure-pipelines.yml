@@ -338,9 +338,11 @@ jobs:
           node scripts/tauri-cli.mjs build --ci
           # 清理 AppImage 打包过程中生成的未压缩临时目录（约 270MB），避免作为构建产物被上传
           rm -rf src-tauri/target/release/bundle/appimage/*.AppDir
-          # 自动归集构建产物至 dist-artifacts/linux
+          # 自动归集构建产物至 dist-artifacts/linux。
+          # 只收各打包目录顶层的正式产物及其签名；不用 *.tar.gz，那会把打 .deb 包的
+          # 中间文件 control.tar.gz / data.tar.gz 一起捞进来。
           mkdir -p dist-artifacts/linux
-          find src-tauri/target/release/bundle -type f \( -name "*.AppImage" -o -name "*.deb" -o -name "*.tar.gz" -o -name "*.sig" \) -exec cp {} dist-artifacts/linux/ \; 2>/dev/null || true
+          find src-tauri/target/release/bundle -maxdepth 2 -type f \( -name "*.AppImage" -o -name "*.AppImage.sig" -o -name "*.deb" -o -name "*.deb.sig" -o -name "*.rpm" -o -name "*.rpm.sig" \) -exec cp {} dist-artifacts/linux/ \; 2>/dev/null || true
         displayName: '打包与归集 Tauri Linux 应用 (AppImage & deb)'
         env:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
