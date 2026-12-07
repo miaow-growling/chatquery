@@ -107,6 +107,20 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
   3. **Linux 构建 (ubuntu-latest)**：安装 WebKitGTK 依赖并生成 `.AppImage` 与 `.deb`；
 - 各平台独立完成签名，并通过智能增量合并自动将全平台产物与哈希汇总上传到同一个 OSS `latest.json` 中。
 
+### 3. 同步上传到 GitHub Release
+各平台打包完成后，会把安装包与自动更新包作为**附件**上传到 GitHub Release。仓库本身不收录构建产物（`target/`、`dist/` 均在 `.gitignore` 中）。OSS 仍是官网下载与自动更新的主渠道，GitHub Release 只作为备份与镜像，不要把更新端点改过去。
+
+**需要的 token**：在 GitHub -> **Settings** -> **Developer settings** -> **Fine-grained tokens** 创建，`Repository access` 只勾选本仓库，`Repository permissions` 里把 **Contents** 设为 **Read and write**。然后以变量名 `GH_TOKEN`（标记为 Secret）添加到 Azure DevOps 的 `Library -> aliyun-oss-chatquery` 变量组。token 只放在变量组里，不要写进仓库的任何文件。
+
+- Release 的标签：由 `v*` 标签触发时就是该标签；手动运行时取 `src-tauri/tauri.conf.json` 的版本号加 `v` 前缀，远端没有这个标签时会在当前提交上创建。
+- 同名附件先删后传，重复运行的结果是确定的；三个平台并行执行，各传各的文件。
+- 未配置 `GH_TOKEN` 时该步骤只发出 Warning 并跳过，不影响构建与 OSS 上传。
+
+本地演练（只列出将要上传的文件，不发起任何请求）：
+```bash
+node scripts/publish-github-release.mjs dist-artifacts/macos --dry-run
+```
+
 ---
 
 ## 四、Tauri 应用内无感自动更新 (In-App Auto-Updater) 机制

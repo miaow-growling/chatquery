@@ -114,6 +114,19 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: $(TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
 
+      # 构建产物作为 GitHub Release 的附件上传，仓库本身不收录产物。
+      # 未在变量组中配置 GH_TOKEN 时跳过并提示。标签：触发构建的 v* 标签，否则取 tauri.conf.json 的版本号。
+      - powershell: |
+          node scripts/publish-github-release.mjs dist-artifacts/windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        displayName: '上传 Windows 安装包到 GitHub Release'
+        condition: succeeded()
+        env:
+          GH_TOKEN: $(GH_TOKEN)
+          BUILD_REASON: $(Build.Reason)
+          BUILD_SOURCEBRANCH: $(Build.SourceBranch)
+          BUILD_SOURCEVERSION: $(Build.SourceVersion)
+
   # =========================================================================
   # 2. macOS 构建 (Apple Silicon arm64 + Intel x64 原生与兼容双架构)
   # =========================================================================
@@ -250,6 +263,19 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: $(TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
 
+      # 构建产物作为 GitHub Release 的附件上传，仓库本身不收录产物。
+      # 未在变量组中配置 GH_TOKEN 时跳过并提示。标签：触发构建的 v* 标签，否则取 tauri.conf.json 的版本号。
+      - script: |
+          set -eo pipefail
+          node scripts/publish-github-release.mjs dist-artifacts/macos
+        displayName: '上传 macOS 安装包到 GitHub Release'
+        condition: succeeded()
+        env:
+          GH_TOKEN: $(GH_TOKEN)
+          BUILD_REASON: $(Build.Reason)
+          BUILD_SOURCEBRANCH: $(Build.SourceBranch)
+          BUILD_SOURCEVERSION: $(Build.SourceVersion)
+
   # =========================================================================
   # 3. Linux 构建 (Ubuntu x86_64 .AppImage 与 .deb)
   # =========================================================================
@@ -339,3 +365,16 @@ jobs:
           OSS_PUBLIC_DOMAIN: $(OSS_PUBLIC_DOMAIN)
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: $(TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
+
+      # 构建产物作为 GitHub Release 的附件上传，仓库本身不收录产物。
+      # 未在变量组中配置 GH_TOKEN 时跳过并提示。标签：触发构建的 v* 标签，否则取 tauri.conf.json 的版本号。
+      - script: |
+          set -eo pipefail
+          node scripts/publish-github-release.mjs dist-artifacts/linux
+        displayName: '上传 Linux 安装包到 GitHub Release'
+        condition: succeeded()
+        env:
+          GH_TOKEN: $(GH_TOKEN)
+          BUILD_REASON: $(Build.Reason)
+          BUILD_SOURCEBRANCH: $(Build.SourceBranch)
+          BUILD_SOURCEVERSION: $(Build.SourceVersion)
