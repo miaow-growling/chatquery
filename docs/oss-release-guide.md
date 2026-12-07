@@ -129,18 +129,28 @@ node scripts/publish-github-release.mjs dist-artifacts/macos --dry-run
 - 完全不签名的包在 macOS 15 上会被判为“已损坏”，没有任何放行入口，只能执行 `xattr -dr com.apple.quarantine /Applications/智询.app` 解除——临时签名就是为了避开这种情况；
 - 应用内自动更新下载的包不带隔离标记，不受影响。
 
-要彻底去掉提示，需要加入 Apple Developer Program，取得 “Developer ID Application” 证书并对每次构建做公证。在 Azure DevOps 的 `Library -> aliyun-oss-chatquery` 变量组里配置以下变量（只放变量组，不要写进仓库），再把它们加入 “打包 Tauri macOS 应用” 步骤的 `env`：
+要彻底去掉提示，需要加入 Apple Developer Program，取得 “Developer ID Application” 证书并对每次构建做公证。在 Azure DevOps 的 `Library -> aliyun-oss-chatquery` 变量组里添加以下变量（都标记为 Secret，只放变量组、不要写进仓库），流水线会自动切换：
 
 | 变量 | 内容 |
 | --- | --- |
-| `APPLE_CERTIFICATE` | 证书导出的 `.p12` 文件的 Base64 内容（`base64 -i certificate.p12 \| pbcopy`） |
+| `APPLE_CERTIFICATE` | 证书导出的 `.p12` 文件的 Base64 内容：`base64 -i certificate.p12 \| pbcopy` |
 | `APPLE_CERTIFICATE_PASSWORD` | 导出 `.p12` 时设置的密码 |
-| `APPLE_SIGNING_IDENTITY` | 形如 `Developer ID Application: 公司名称 (TEAMID)`，可用 `security find-identity -v -p codesigning` 查看 |
-| 公证凭据（二选一） | `APPLE_ID`、`APPLE_PASSWORD`（Apple ID 的 App 专用密码）、`APPLE_TEAM_ID`；或 `APPLE_API_ISSUER`、`APPLE_API_KEY`、`APPLE_API_KEY_PATH`（App Store Connect API 密钥） |
+| `APPLE_SIGNING_IDENTITY` | 形如 `Developer ID Application: 名字 (TEAMID)`，可用 `security find-identity -v -p codesigning` 查看 |
+| `APPLE_ID` | Apple Account 邮箱 |
+| `APPLE_PASSWORD` | Apple Account 的 **App 专用密码**（account.apple.com → 登录与安全 → App 专用密码），不是登录密码 |
+| `APPLE_TEAM_ID` | Team ID，在 developer.apple.com → Account → Membership details 查看 |
 
-读取到 `APPLE_CERTIFICATE` 后，Tauri 会临时创建钥匙串、导入证书，自动完成签名与公证。环境变量 `APPLE_SIGNING_IDENTITY` 的优先级高于配置文件里的 `"-"`，所以到时不需要改代码。
+「打包 Tauri macOS 应用」步骤会先检查 `APPLE_CERTIFICATE`：
 
-Windows 安装包同样没有数字签名，首次运行会有 SmartScreen 的“已保护你的电脑”提示，点“更多信息 → 仍要运行”即可；要去掉需要代码签名证书（Authenticode 或 Azure Trusted Signing）并在 `bundle.windows` 里配置。
+- 没有配置：清空这些变量，回落到 `tauri.conf.json` 里的临时签名 `"-"`，行为与现在一致；
+- 配置了但缺少 `APPLE_CERTIFICATE_PASSWORD` 或 `APPLE_SIGNING_IDENTITY`：直接报错，避免默默产出未签名包；
+- 证书齐全但缺少公证凭据（`APPLE_TEAM_ID` 或 `APPLE_ID`）：只发 Warning，本次只签名不公证，产物仍会被 Gatekeeper 拦。
+
+读取到 `APPLE_CERTIFICATE` 后，Tauri 会临时创建钥匙串（密码自动随机生成，不需要额外变量）、导入证书，然后签名并对 app 做公证。环境变量 `APPLE_SIGNING_IDENTITY` 的优先级高于配置文件里的 `"-"`，所以不需要改代码。
+
+App Store Connect API 密钥那条路（`APPLE_API_ISSUER` / `APPLE_API_KEY` / `APPLE_API_KEY_PATH`）需要把 `.p8` 私钥文件放到构建机上，变量组存不了文件，所以这里用 Apple ID + App 专用密码；YAML 里也透传了这三个变量，将来若改用密钥方式（例如先用 Secure Files 下载到工作目录再指定路径）可以直接接上。
+
+Windows 安装包同样没有数字签名，首次运行会有 SmartScreen 的“已保护你的电脑”提示，点“更多信息 → 仍要运行”即可；要去掉需要代码签名证书（Authenticode 或 Azure Artifact Signing，原 Trusted Signing）并在 `bundle.windows` 里配置。
 
 ---
 

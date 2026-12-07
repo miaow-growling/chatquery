@@ -189,6 +189,32 @@ jobs:
             export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
           fi
 
+          # 变量组里配了 APPLE_CERTIFICATE 就用 Developer ID 证书签名并公证；
+          # 没配时把未解析的占位符清空，回落到 tauri.conf.json 的临时签名（"-"）。
+          # 注意：变量缺省时 Azure 不会替换 $(VAR)，而是原样传入，所以必须显式判断。
+          if [[ "$APPLE_CERTIFICATE" == "\$(APPLE_CERTIFICATE)" ]]; then
+            echo "=== 未配置 APPLE_CERTIFICATE，使用临时签名（用户首次打开需在 系统设置 中允许）==="
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            unset APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH
+          else
+            echo "=== 已配置签名证书：签名身份 ${APPLE_SIGNING_IDENTITY}，Team ${APPLE_TEAM_ID} ==="
+            if [[ -z "$APPLE_CERTIFICATE_PASSWORD" || "$APPLE_CERTIFICATE_PASSWORD" == "\$(APPLE_CERTIFICATE_PASSWORD)" ]]; then
+              echo "##vso[task.logissue type=error]配置了 APPLE_CERTIFICATE，但缺少 APPLE_CERTIFICATE_PASSWORD"
+              exit 1
+            fi
+            if [[ -z "$APPLE_SIGNING_IDENTITY" || "$APPLE_SIGNING_IDENTITY" == "\$(APPLE_SIGNING_IDENTITY)" ]]; then
+              echo "##vso[task.logissue type=error]配置了 APPLE_CERTIFICATE，但缺少 APPLE_SIGNING_IDENTITY（形如 Developer ID Application: 名字 (TEAMID)）"
+              exit 1
+            fi
+            # 公证凭据缺失时构建仍会成功，但产物只签名不公证，用户打开仍会被拦
+            if [[ -z "$APPLE_TEAM_ID" || "$APPLE_TEAM_ID" == "\$(APPLE_TEAM_ID)" ]]; then
+              echo "##vso[task.logissue type=warning]未配置 APPLE_TEAM_ID，本次只签名、不做公证"
+            elif [[ -z "$APPLE_ID" || "$APPLE_ID" == "\$(APPLE_ID)" ]]; then
+              echo "##vso[task.logissue type=warning]未配置 APPLE_ID / APPLE_PASSWORD，本次只签名、不做公证"
+            fi
+          fi
+
           echo "=== [1/2] 打包 Apple Silicon 原生版 (aarch64-apple-darwin) ==="
           # 直接调用本地 Tauri CLI（不经过 npx，避免回退下载无 bin 的 tauri 包）
           node scripts/tauri-cli.mjs build --ci --target aarch64-apple-darwin
@@ -199,6 +225,16 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: $(TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
+          # Apple 代码签名与公证（变量组 aliyun-oss-chatquery，均标记为 Secret）
+          APPLE_CERTIFICATE: $(APPLE_CERTIFICATE)
+          APPLE_CERTIFICATE_PASSWORD: $(APPLE_CERTIFICATE_PASSWORD)
+          APPLE_SIGNING_IDENTITY: $(APPLE_SIGNING_IDENTITY)
+          APPLE_ID: $(APPLE_ID)
+          APPLE_PASSWORD: $(APPLE_PASSWORD)
+          APPLE_TEAM_ID: $(APPLE_TEAM_ID)
+          APPLE_API_ISSUER: $(APPLE_API_ISSUER)
+          APPLE_API_KEY: $(APPLE_API_KEY)
+          APPLE_API_KEY_PATH: $(APPLE_API_KEY_PATH)
 
       - script: |
           # 自动归集构建产物至临时导出目录（同时收集 arm64 与 x64 的 .dmg 安装包及热更新增量包与签名）
