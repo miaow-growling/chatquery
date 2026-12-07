@@ -36,9 +36,12 @@ jobs:
           cd frontend
           # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
           npm ci --include=dev
-          if (-not (Test-Path "node_modules/@tauri-apps/cli/tauri.js")) {
-            Write-Error "前端依赖缺少 @tauri-apps/cli，无法打包。"
-            exit 1
+          # 校验构建实际调用的三个入口文件（与 scripts/tauri-cli.mjs、frontend 的 build 脚本一致）
+          foreach ($f in @("node_modules/@tauri-apps/cli/tauri.js", "node_modules/typescript/bin/tsc", "node_modules/vite/bin/vite.js")) {
+            if (-not (Test-Path $f)) {
+              Write-Error "前端依赖不完整，缺少 $f，无法打包。"
+              exit 1
+            }
           }
 
       - name: Build frontend

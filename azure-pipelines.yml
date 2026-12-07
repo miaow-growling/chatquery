@@ -47,9 +47,9 @@ jobs:
       - task: Cache@2
         displayName: '缓存 npm 依赖 (node_modules)'
         inputs:
-          key: 'npm | "$(Agent.OS)" | frontend/package-lock.json'
+          key: 'npm2 | "$(Agent.OS)" | frontend/package-lock.json'
           restoreKeys: |
-            npm | "$(Agent.OS)"
+            npm2 | "$(Agent.OS)"
           path: $(System.DefaultWorkingDirectory)/frontend/node_modules
 
       # 缓存 Cargo 依赖库
@@ -63,23 +63,32 @@ jobs:
 
       - powershell: |
           Set-Location -Path "$(System.DefaultWorkingDirectory)\frontend"
-          $cli = "node_modules\@tauri-apps\cli\tauri.js"
+          # 构建实际调用的三个入口文件（与 scripts/tauri-cli.mjs、frontend 的 build 脚本一致）。
+          # 不校验 node_modules\.bin：CI 缓存还原的 node_modules 可能缺少 .bin 垫片。
+          $required = @(
+            "node_modules\@tauri-apps\cli\tauri.js",
+            "node_modules\typescript\bin\tsc",
+            "node_modules\vite\bin\vite.js"
+          )
           Write-Host ("node: " + (node -v) + "  npm: " + (npm -v) + "  arch: " + (node -p "process.arch"))
-          Write-Host ("npm omit 配置: [" + (npm config get omit) + "]")
+          Write-Host ("npm omit 配置: [" + (npm config get omit) + "]  bin-links 配置: [" + (npm config get bin-links) + "]")
           # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
           npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path $cli)) {
-            Write-Host "⚠️ 安装后未找到 Tauri CLI，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
+          $missing = @($required | Where-Object { -not (Test-Path $_) })
+          if ($missing.Count -gt 0) {
+            Write-Host ("⚠️ 安装后缺少构建入口: " + ($missing -join ", ") + "，可能是 node_modules 缓存不完整，改用 npm ci 全新安装...")
             npm ci --include=dev --registry=https://registry.npmjs.org
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $missing = @($required | Where-Object { -not (Test-Path $_) })
           }
-          if (-not (Test-Path $cli)) {
-            Write-Host "##vso[task.logissue type=error]前端依赖缺少 @tauri-apps/cli，无法打包。"
+          if ($missing.Count -gt 0) {
+            Write-Host ("##vso[task.logissue type=error]前端依赖不完整，缺少: " + ($missing -join ", "))
             Write-Host "##vso[task.logissue type=error]请检查 npm 是否忽略了 devDependencies（npm config get omit / NODE_ENV）。"
             exit 1
           }
-          Write-Host "Tauri CLI 已就绪: $cli"
+          $shims = (Get-ChildItem "node_modules\.bin" -ErrorAction SilentlyContinue | Measure-Object).Count
+          Write-Host "构建入口已就绪（node_modules\.bin 垫片数: $shims，仅供参考，构建不依赖它）"
         displayName: '安装前端依赖 (npm install)'
 
       - powershell: |
@@ -163,9 +172,9 @@ jobs:
       - task: Cache@2
         displayName: '缓存 npm 依赖 (node_modules)'
         inputs:
-          key: 'npm | "$(Agent.OS)" | frontend/package-lock.json'
+          key: 'npm2 | "$(Agent.OS)" | frontend/package-lock.json'
           restoreKeys: |
-            npm | "$(Agent.OS)"
+            npm2 | "$(Agent.OS)"
           path: $(System.DefaultWorkingDirectory)/frontend/node_modules
 
       # 缓存 Cargo 依赖库
@@ -179,21 +188,26 @@ jobs:
 
       - script: |
           cd frontend
-          cli="node_modules/@tauri-apps/cli/tauri.js"
+          # 构建实际调用的三个入口文件（与 scripts/tauri-cli.mjs、frontend 的 build 脚本一致）。
+          # 不校验 node_modules/.bin：CI 缓存还原的 node_modules 可能缺少 .bin 垫片。
+          required="node_modules/@tauri-apps/cli/tauri.js node_modules/typescript/bin/tsc node_modules/vite/bin/vite.js"
+          missing() { for f in $required; do [ -f "$f" ] || echo "$f"; done; }
           echo "node: $(node -v)  npm: $(npm -v)  arch: $(node -p 'process.arch')"
-          echo "npm omit 配置: [$(npm config get omit)]"
+          echo "npm omit 配置: [$(npm config get omit)]  bin-links 配置: [$(npm config get bin-links)]"
           # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
-          npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline
-          if [ ! -f "$cli" ]; then
-            echo "⚠️ 安装后未找到 Tauri CLI，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
-            npm ci --include=dev --registry=https://registry.npmjs.org
+          npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline || { echo "npm install 失败"; exit 1; }
+          miss="$(missing)"
+          if [ -n "$miss" ]; then
+            echo "⚠️ 安装后缺少构建入口: $(echo "$miss" | tr '\n' ' ')，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
+            npm ci --include=dev --registry=https://registry.npmjs.org || { echo "npm ci 失败"; exit 1; }
+            miss="$(missing)"
           fi
-          if [ ! -f "$cli" ]; then
-            echo "##vso[task.logissue type=error]前端依赖缺少 @tauri-apps/cli，无法打包。"
+          if [ -n "$miss" ]; then
+            echo "##vso[task.logissue type=error]前端依赖不完整，缺少: $(echo "$miss" | tr '\n' ' ')"
             echo "##vso[task.logissue type=error]请检查 npm 是否忽略了 devDependencies（npm config get omit / NODE_ENV）。"
             exit 1
           fi
-          echo "Tauri CLI 已就绪: $(pwd)/$cli"
+          echo "构建入口已就绪（node_modules/.bin 垫片数: $(ls node_modules/.bin 2>/dev/null | wc -l | tr -d ' ')，仅供参考，构建不依赖它）"
         displayName: '安装前端依赖 (npm install)'
 
       - script: |
@@ -311,9 +325,9 @@ jobs:
       - task: Cache@2
         displayName: '缓存 npm 依赖 (node_modules)'
         inputs:
-          key: 'npm | "$(Agent.OS)" | frontend/package-lock.json'
+          key: 'npm2 | "$(Agent.OS)" | frontend/package-lock.json'
           restoreKeys: |
-            npm | "$(Agent.OS)"
+            npm2 | "$(Agent.OS)"
           path: $(System.DefaultWorkingDirectory)/frontend/node_modules
 
       # 缓存 Cargo 依赖库
@@ -327,21 +341,26 @@ jobs:
 
       - script: |
           cd frontend
-          cli="node_modules/@tauri-apps/cli/tauri.js"
+          # 构建实际调用的三个入口文件（与 scripts/tauri-cli.mjs、frontend 的 build 脚本一致）。
+          # 不校验 node_modules/.bin：CI 缓存还原的 node_modules 可能缺少 .bin 垫片。
+          required="node_modules/@tauri-apps/cli/tauri.js node_modules/typescript/bin/tsc node_modules/vite/bin/vite.js"
+          missing() { for f in $required; do [ -f "$f" ] || echo "$f"; done; }
           echo "node: $(node -v)  npm: $(npm -v)  arch: $(node -p 'process.arch')"
-          echo "npm omit 配置: [$(npm config get omit)]"
+          echo "npm omit 配置: [$(npm config get omit)]  bin-links 配置: [$(npm config get bin-links)]"
           # @tauri-apps/cli 位于 devDependencies，必须显式包含 dev 依赖
-          npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline
-          if [ ! -f "$cli" ]; then
-            echo "⚠️ 安装后未找到 Tauri CLI，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
-            npm ci --include=dev --registry=https://registry.npmjs.org
+          npm install --include=dev --registry=https://registry.npmjs.org --prefer-offline || { echo "npm install 失败"; exit 1; }
+          miss="$(missing)"
+          if [ -n "$miss" ]; then
+            echo "⚠️ 安装后缺少构建入口: $(echo "$miss" | tr '\n' ' ')，可能是 node_modules 缓存不完整，改用 npm ci 全新安装..."
+            npm ci --include=dev --registry=https://registry.npmjs.org || { echo "npm ci 失败"; exit 1; }
+            miss="$(missing)"
           fi
-          if [ ! -f "$cli" ]; then
-            echo "##vso[task.logissue type=error]前端依赖缺少 @tauri-apps/cli，无法打包。"
+          if [ -n "$miss" ]; then
+            echo "##vso[task.logissue type=error]前端依赖不完整，缺少: $(echo "$miss" | tr '\n' ' ')"
             echo "##vso[task.logissue type=error]请检查 npm 是否忽略了 devDependencies（npm config get omit / NODE_ENV）。"
             exit 1
           fi
-          echo "Tauri CLI 已就绪: $(pwd)/$cli"
+          echo "构建入口已就绪（node_modules/.bin 垫片数: $(ls node_modules/.bin 2>/dev/null | wc -l | tr -d ' ')，仅供参考，构建不依赖它）"
         displayName: '安装前端依赖 (npm install)'
 
       - script: |
