@@ -13,9 +13,10 @@
  *
  * 标签的确定顺序：--tag 参数 > 触发构建的 git 标签 > src-tauri/tauri.conf.json 的版本号加 v 前缀。
  *
- * 附件名：GitHub 存储附件时会直接剥离文件名中的非 ASCII 字符（智询_0.1.1_amd64.deb 会变成
- * _0.1.1_amd64.deb），所以上传前主动改成可读的 ASCII 名：产品名换成 ChatQuery，
- * "免安装绿色版" 换成 portable。只影响 GitHub Release 上的附件名，OSS 上的文件名不变。
+ * 附件名：GitHub 存储附件时会改写文件名——去掉非 ASCII 字符（智询_0.1.1_amd64.deb 会变成
+ * _0.1.1_amd64.deb），开头的点也会被去掉（智询.app.tar.gz 会变成 app.tar.gz）——所以上传前
+ * 主动改成可读的 ASCII 名：产品名换成 ChatQuery，"免安装绿色版" 换成 portable。
+ * 只影响 GitHub Release 上的附件名，OSS 上的文件名不变。
  * 重新运行时会删除此前被剥离坏的旧附件、误传的打包中间文件，不需要手动清理。
  *
  * 三个平台的 job 并行执行，可能同时创建同一个 Release：创建冲突时改为读取已存在的那个。
@@ -64,8 +65,14 @@ function parseArgs(argv) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** GitHub 剥离非 ASCII 字符后的名字，用于找到此前上传时被改坏的旧附件。 */
+/** 去掉非 ASCII 字符。 */
 const stripNonAscii = (name) => name.replace(/[^\x20-\x7E]/g, '');
+
+/**
+ * 早期版本直接用中文文件名上传时，GitHub 实际存下来的附件名：去掉非 ASCII 字符后，
+ * 开头的点也会被去掉（智询.app.tar.gz → app.tar.gz）。用来找到那些被改坏的旧附件。
+ */
+const githubLegacyName = (name) => stripNonAscii(name).replace(/^\.+/, '');
 
 /** 把产物文件名转成 GitHub 上可读的 ASCII 名。 */
 function toAsciiName(name, productName) {
@@ -184,8 +191,8 @@ function planUploads({ files, dir, productName }) {
     }
     if (seen.has(name)) throw new Error(`两个文件改写成同一个附件名 ${name}: ${seen.get(name)} 与 ${original}`);
     seen.set(name, original);
-    const stripped = stripNonAscii(original);
-    uploads.push({ file, original, name, legacyName: stripped !== name ? stripped : null });
+    const legacyName = githubLegacyName(original);
+    uploads.push({ file, original, name, legacyName: legacyName !== name ? legacyName : null });
   }
   return { skipped, notes, uploads };
 }
@@ -296,7 +303,7 @@ async function main() {
 
   // 重新运行时需要清理的旧附件：被 GitHub 剥离过中文名的、此前误传的打包中间文件
   const staleNames = [...new Set([...uploads.map((u) => u.legacyName), ...JUNK_NAMES].filter(Boolean))];
-  const staleSkipped = skipped.map((s) => stripNonAscii(s.original)).filter((n) => !uploads.some((u) => u.name === n));
+  const staleSkipped = skipped.map((s) => githubLegacyName(s.original)).filter((n) => n && !uploads.some((u) => u.name === n));
   const allStale = [...new Set([...staleNames, ...staleSkipped])];
 
   if (args.dryRun) {
